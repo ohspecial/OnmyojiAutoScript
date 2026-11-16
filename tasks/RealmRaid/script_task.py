@@ -28,6 +28,7 @@ from module.atom.click import RuleClick
 class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
     round_retreat_done: bool = False
     first_attack_pending_after_retreat: bool = False
+    round_has_formal_failure: bool = False
 
     def _handle_result(self, context: BattleContext, config: GeneralBattleConfig) -> BattleAction:
         if config.quick_exit:
@@ -82,16 +83,19 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         # 真实挑战次数不包含退四；通用战斗的 current_count 会统计快速退出，不能用于本任务的挑战上限。
         success = True
         real_attack_count = 0
-        # 普通战败也会留下失败标记，不能由盘面推断本轮已经主动退出四次。
-        self.round_retreat_done = False
-        self.first_attack_pending_after_retreat = False
+        self.restore_round_state()
 
         while 1:
             self.screenshot()
             # 刷新确认弹窗可能因页面响应延迟残留，先关闭后再识别盘面。
             if self.appear(GlobalGameAssets.I_UI_CONFIRM):
-                logger.info("Pop-up detected: Refresh Confirmation. Clicking Confirm.")
-                self.appear_then_click(GlobalGameAssets.I_UI_CONFIRM, interval=1.5)
+                logger.info('Pending refresh confirmation detected, complete refresh with timeout')
+                if not self.check_refresh(screenshot=False):
+                    success = False
+                    break
+                self.round_retreat_done = False
+                self.first_attack_pending_after_retreat = False
+                self.round_has_formal_failure = False
                 continue
 
             if not self.check_ticket(con.raid_config.number_base):
@@ -106,16 +110,13 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
             formal_failures = [position for position in failed_positions
                                if position != 1 or not self.first_attack_pending_after_retreat]
             if formal_failures:
-                logger.info(f'Formal challenge failures {formal_failures}, ensure retreat four and refresh')
-                if self.refresh_round(con, failed_position=formal_failures[0]):
-                    continue
-                success = False
-                break
+                self.round_has_formal_failure = True
 
             force_first_attack = False
 
             # 阶段只以游戏盘面的三胜标记为准；任务从中途盘面启动时也能正确处理已三胜的一轮。
-            if self.has_three_wins(False):
+            three_wins = self.has_three_wins(False)
+            if three_wins:
                 logger.info('Three wins detected, resolve current round after retreat four')
                 three_win_action = self.process_three_win_stage(con)
                 if three_win_action == 'refreshed':
@@ -125,20 +126,25 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
                     break
                 force_first_attack = three_win_action == 'attack_first'
 
-            # 主动退四留下的位置1失败标记，不代表正式挑战失败。
             if failed_positions:
-                logger.info(f'Retreat failure positions pending formal challenge: {failed_positions}')
+                logger.info(f'Skip failed positions while selecting the next target: {failed_positions}')
 
             if force_first_attack:
                 medal, index = None, 1
             else:
                 medal, index = self.find_one(False, exclude_positions=set(failed_positions))
             if not medal and not index:
-                logger.info('No target can be attacked, refresh current round')
-                if self.refresh_round(con):
-                    continue
-                success = False
-                break
+                if three_wins or failed_positions:
+                    # 未满三胜且其余可选目标都失败时，也允许退四后刷新，不再重试失败目标。
+                    logger.info('No remaining target can be attacked, ensure retreat four and refresh')
+                    if self.refresh_round(con):
+                        continue
+                    success = False
+                    break
+                else:
+                    logger.warning('No target detected before three wins, keep current round and stop')
+                    success = False
+                    break
 
             lock_before = con.general_battle_config.lock_team_enable
 
@@ -162,15 +168,23 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
             if lock_before:
                 con.general_battle_config.lock_team_enable = lock_before
 
+            if not last_battle:
+                self.round_has_formal_failure = True
+
             if self.reward_detect_click(False):
                 logger.info('Rewards of three wins')
 
-            if not last_battle:
-                logger.info(f'Formal challenge at position {index} lost, ensure retreat four and refresh')
-                if self.refresh_round(con, failed_position=index):
+            # 先领取三胜奖励，再处理本轮失败；即使本次胜利刚好达到挑战上限，也先完成刷新。
+            if self.round_has_formal_failure and self.has_three_wins():
+                # 刷新统一由当前左上角标记确认退四状态。
+                failed_position = index if not last_battle else None
+                logger.info('Three wins reached after a formal failure, ensure retreat four and refresh')
+                if self.refresh_round(con, failed_position=failed_position):
                     continue
                 success = False
                 break
+            if not last_battle:
+                logger.info(f'Formal challenge at position {index} lost before three wins, continue attacking')
 
         self.goto_page(page_exploration)
         self.set_next_run(task='RealmRaid', success=success, finish=True)
@@ -356,7 +370,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
 
     def has_three_wins(self, screenshot: bool=True) -> bool:
         """
-        通过游戏界面的三胜标记判断本轮是否进入全清阶段。
+        通过游戏界面的三胜标记判断本轮是否已获得三胜奖励。
 
         不能使用本次任务的战斗计数，因为脚本可能从已经有胜场的盘面开始执行。
         """
@@ -368,7 +382,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         """
         判断左上角第一个目标是否已经成功或失败。
 
-        此状态仅用于盘面与换轮判断，失败标记不能证明已经执行过退四。
+        左上角失败或成功都是本轮已退四的持久标记，同时用于识别九胜自动换轮。
         """
         if screenshot:
             self.screenshot()
@@ -378,11 +392,25 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         self.false_image.roi_back = self.false_roi[0]
         return self.appear(self.false_image)
 
+    def restore_round_state(self) -> None:
+        """重进时，第1格失败或成功都恢复为已退四；失败格仍可等待正式挑战。"""
+        failed_positions = self.get_failed_positions()
+        self.round_retreat_done = self.is_first_position_finished(False)
+        self.first_attack_pending_after_retreat = 1 in failed_positions
+        self.round_has_formal_failure = any(
+            position != 1 or not self.first_attack_pending_after_retreat for position in failed_positions
+        )
+        if self.round_retreat_done:
+            logger.info('Position 1 success or failure mark detected on entry, restore completed retreat four')
+
     def sync_round_state(self) -> None:
-        """第1格完成标记连续两帧消失时，清除九胜自动换轮遗留的退四状态。"""
-        if not self.round_retreat_done:
+        """第1格有成功或失败标记即已退四；标记连续两帧消失时清除上一轮状态。"""
+        if not self.appear(self.I_RR_PERSON):
             return
-        if not self.appear(self.I_RR_PERSON) or self.is_first_position_finished(False):
+        if self.is_first_position_finished(False):
+            self.round_retreat_done = True
+            return
+        if not self.round_retreat_done:
             return
         self.screenshot()
         if not self.appear(self.I_RR_PERSON) or self.is_first_position_finished(False):
@@ -390,10 +418,12 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         logger.info('New realm raid board detected, reset retreat four state')
         self.round_retreat_done = False
         self.first_attack_pending_after_retreat = False
+        self.round_has_formal_failure = False
 
     def retreat_four_at_first(self, config: RealmRaid, position: int=1) -> bool:
         """
-        默认在左上角主动退出四次；第1格已击破时可指定仍能挑战的失败格。
+        在指定位置主动退出四次，任务默认使用左上角。
+        是否需要执行由 ensure_retreat_four 根据左上角成功或失败标记判断。
         主动退出不计入真实挑战次数。
         """
         logger.info(f'Execute retreat four at position {position}')
@@ -422,6 +452,11 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         if not config.raid_config.exit_four or self.round_retreat_done:
             return True
 
+        # 左上角成功或失败都代表本轮已退四，不再依赖本次任务的内存状态。
+        if self.is_first_position_finished():
+            self.round_retreat_done = True
+            return True
+
         # 主动退出不消耗突破券，但进入战斗仍要求账号当前至少持有一张券。
         if not self.check_ticket():
             logger.warning('Retreat four cannot start without a realm raid pass')
@@ -438,52 +473,46 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
 
     def refresh_round(self, config: RealmRaid, failed_position: int | None=None) -> bool:
         """
-        结束当前轮：普通挑战失败或无其他目标时，先确保实际完成退四再刷新。
+        三胜后或未三胜但其余可选目标均失败时，先确保完成退四再刷新。
         """
-        position = 1
-        if config.raid_config.exit_four and not self.round_retreat_done:
-            self.screenshot()
-            if self.appear(self.I_RAID_SUCCESS):
-                # 已击破的第1格不能再挑战，改用本次失败格或其他可挑战目标。
-                position = failed_position if failed_position != 1 else None
-                if position is None:
-                    failures = [p for p in self.get_failed_positions(False) if p != 1]
-                    if failures:
-                        position = failures[0]
-                    else:
-                        _, position = self.find_one(False, exclude_positions={1})
-                if position is None:
-                    logger.warning('No target available for retreat four, stop realm raid')
-                    return False
-        completed = (self.ensure_retreat_four(config) if position == 1
-                     else self.ensure_retreat_four(config, position=position))
-        if not completed:
+        if failed_position is not None:
+            logger.info(f'Resolve round after formal failure at position {failed_position}')
+        # 退四统一检查左上角标记；已成功时同样无需到其他格补退四。
+        if not self.ensure_retreat_four(config):
+            logger.warning('Retreat four could not be ensured, end realm raid as failed')
             return False
         if not self.check_refresh():
+            logger.warning('Refresh failed, end current realm raid task as failed')
             return False
 
         self.round_retreat_done = False
         self.first_attack_pending_after_retreat = False
+        self.round_has_formal_failure = False
         return True
 
     def process_three_win_stage(self, config: RealmRaid) -> str:
         """
         处理三胜后的盘面。
 
-        普通失败包含第1格，补齐退四后刷新；仅主动退四留下的失败标记等待正式挑战。
+        本轮有过正式失败，补齐退四后刷新；仅退四留下的失败标记等待正式挑战。
 
         :return: attack_first、continue、refreshed 或 stop
         """
         failed_positions = self.get_failed_positions()
+        first_finished = self.is_first_position_finished(False)
+        if first_finished:
+            self.round_retreat_done = True
         formal_failures = [
             position for position in failed_positions if position != 1
             or not self.first_attack_pending_after_retreat
         ]
-        if formal_failures:
+        if formal_failures or self.round_has_formal_failure:
+            self.round_has_formal_failure = True
             logger.info(
                 f'Formal challenge failures {formal_failures}, ensure retreat four and refresh'
             )
-            return 'refreshed' if self.refresh_round(config, failed_position=formal_failures[0]) else 'stop'
+            failed_position = formal_failures[0] if formal_failures else None
+            return 'refreshed' if self.refresh_round(config, failed_position=failed_position) else 'stop'
 
         if self.first_attack_pending_after_retreat:
             logger.info(
@@ -492,7 +521,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
             )
             return 'attack_first'
 
-        if self.is_first_position_finished(False):
+        if first_finished:
             logger.info('Position 1 was won, continue clearing current round')
             return 'continue'
 
