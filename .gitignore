@@ -34,7 +34,6 @@ module/config/i18n/*.json
 !dev_tools/Spyxx/spyxx_amd64.exe
 !dev_tools/ViewWizard2/ViewWizard2.exe
 !dev_tools/ViewWizard3/ViewWizard.exe
-dev_tools/assets_test.py
 #hya
 deploy/launcher/oas-backend.bat
 deploy/launcher/oas-server.bat
@@ -169,6 +168,23 @@ coverage.xml
 *.cover
 .hypothesis/
 .pytest_cache/
+
+# Local test suites and their fixtures
+/tests/
+
+# Standalone offline regression checks
+/dev_tools/check_meta_demon_assistance.py
+/dev_tools/check_meta_demon_settings.py
+/dev_tools/check_meta_demon_ticket_selection.py
+/dev_tools/check_quick_loadout.py
+/dev_tools/check_ticket_pair.py
+
+# Standalone manual smoke tests
+/module/team_flow/mqtt_test.py
+/tasks/Component/Costume/costume_test.py
+/tasks/Component/Costume/costume_test_shikigami.py
+/tasks/Component/CostumeBattle/costume_test_battle.py
+/tasks/Hyakkiyakou/utils/exp_test.py
 
 # Translations
 *.mo
