@@ -69,6 +69,13 @@ class SixRealmsCommon(GameUi, SixRealmsAssets):
         self.appear_then_click(self.I_UI_CANCEL)
         return False
 
+    def dismiss_blessing_purchase(self) -> bool:
+        if not self.appear(self.I_SR_CHECK_BUY_BOX):
+            return False
+        if not self.appear_then_click(self.I_SR_NOT_TIP, interval=1.5):
+            return False
+        return self.appear_then_click(self.I_SR_BLESSING_CANCEL) or self.appear_then_click(self.I_UI_CANCEL)
+
     def enter_battle(self, fire_rule: RuleImage, boss_unlock: RuleImage = None, boss_lock: RuleImage = None,
                      normal_unlock: RuleImage = None, normal_lock: RuleImage = None) -> bool:
         """

@@ -331,6 +331,8 @@ class SixRealmsAssets:
 	# 是否前往购买万象赐福标志 
 	I_SR_CHECK_BUY_BOX = RuleImage(roi_front=(484,290,295,47), roi_back=(405,230,467,255), threshold=0.8, method="Template matching", file="./tasks/SixRealms/sr/sr_sr_check_buy_box.png")
 	# 不再提醒 
-	I_SR_NOT_TIP = RuleImage(roi_front=(543,342,37,37), roi_back=(405,230,467,255), threshold=0.8, method="Template matching", file="./tasks/SixRealms/sr/sr_sr_not_tip.png")
+	I_SR_NOT_TIP = RuleImage(roi_front=(564,343,37,37), roi_back=(405,230,467,255), threshold=0.8, method="Template matching", file="./tasks/SixRealms/sr/sr_sr_not_tip.png")
+	# 赐福购买弹窗的取消按钮
+	I_SR_BLESSING_CANCEL = RuleImage(roi_front=(472,417,111,42), roi_back=(424,371,212,116), threshold=0.8, method="Template matching", file="./tasks/SixRealms/sr/sr_sr_blessing_cancel.png")
 
 
