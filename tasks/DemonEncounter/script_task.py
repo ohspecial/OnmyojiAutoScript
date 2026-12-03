@@ -197,8 +197,7 @@ class ScriptTask(GameUi, GeneralBattle, DemonEncounterAssets, SwitchSoul):
             logger.info('Unknown scene Or Boss fight failed.waiting for Prepare_Button appear...')
             self.wait_until_appear(self.I_PREPARE_HIGHLIGHT, wait_time=2)
 
-        # 等待回到挑战boss主界面
-        self.wait_until_appear(self.I_BOSS_GATHER)
+        # 战绩弹层可能挡住集结按钮，识别到返回按钮即可退出。
         while 1:
             self.screenshot()
             if self.appear(self.I_DE_LOCATION):
