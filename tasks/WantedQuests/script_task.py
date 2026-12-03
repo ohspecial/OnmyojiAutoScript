@@ -354,7 +354,7 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
             click_count = 0
             while 1:
                 self.screenshot()
-                if self.get_current_page() in [page_battle_prepare, page_battle]:
+                if self.detect_page_in(page_battle_prepare, page_battle, include_global=False) is not None:
                     self.run_general_battle(self.battle_config, exit_matcher=any_of(self.I_UI_BACK_RED, self.I_WQSE_SPECIAL_FIRE))
                     break
                 if self.appear_then_click(self.I_WQSE_FIRE, interval=1):
