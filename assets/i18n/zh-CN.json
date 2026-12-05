@@ -315,6 +315,8 @@
   "AutoStory": "自动剧情",
   "CustomTask": "自定义任务",
   "ExplorationFight": "探索推进",
+  "AutoSecret": "自动秘闻",
+  "auto_secret_config": "通用设置",
   "Success": "成功",
   "account": "目标账号",
   "account_alias": "账号别名",

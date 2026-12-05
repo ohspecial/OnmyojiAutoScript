@@ -7,6 +7,8 @@
   "AutoStory": "Auto story",
   "ExplorationFight": "Chapter progression",
   "CustomTask": "Custom tasks",
+  "AutoSecret": "Auto Secret Zones",
+  "auto_secret_config": "General settings",
   "exploration_fight_config": "General settings",
   "task_list": "Task list",
   "account": "Target account",

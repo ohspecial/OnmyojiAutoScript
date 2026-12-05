@@ -90,6 +90,7 @@ from tasks.Chess.config import Chess
 
 from tasks.AutoStory.config import AutoStory
 from tasks.ExplorationFight.config import ExplorationFight
+from tasks.AutoSecret.config import AutoSecret
 from tasks.CustomTask.config import CustomTask, ENTRY_PREFIX
 
 
@@ -177,6 +178,7 @@ class ConfigModel(ConfigBase):
 
     auto_story: AutoStory = Field(default_factory=AutoStory)
     exploration_fight: ExplorationFight = Field(default_factory=ExplorationFight)
+    auto_secret: AutoSecret = Field(default_factory=AutoSecret)
     custom_task: CustomTask = Field(default_factory=CustomTask)
 
     def __init__(self, config_name: str=None, **data) -> None:
