@@ -1,271 +1,226 @@
-"""协同对弈：invitation。"""
+"""协同对弈邀请、入队、返回大厅与匹配入口。"""
 
-import time
+from module.base.timer import Timer
+from module.image.recipes import match_highlight_rule
 from module.logger import logger
-from module.cooperation import prepare_battle_cooperation
-from tasks.DraftDuel.config import DraftMatchMode
-from tasks.Component.GeneralBattle.assets import GeneralBattleAssets
-from tasks.GameUi.assets import GameUiAssets
+from tasks.DraftDuel.config import DraftDuelConfig, DraftMatchMode
 from tasks.GameUi.page import page_draft_duel
-from tasks.GameUi.default_pages import page_reward, random_click
-
-FIRST_INVITE_RETRY_SECONDS = 20
-CONTINUE_INVITE_RETRY_SECONDS = 30
 
 
 class DraftDuelInvitationMixin:
-    def prepare_battle_cooperation(self, task):
-        prepare_battle_cooperation(self, task)
-
-    def _read_friend_classes(self):
-        # 保留实际页签位置，避免某一项 OCR 读空后点到前一个页签。
-        for attempt in range(2):
-            tabs = []
-            for index in range(1, 5):
-                text = getattr(self, f'O_F_LIST_{index}').ocr(self.device.image) or ''
-                name = self._normalize_friend_class_name(text.replace(' ', '').replace('、', ''))
-                tabs.append(name if name in ('好友', '最近', '寮友', '跨区') else '')
-            if any(tabs) or attempt:
-                return tabs
+    def _wait_member_selection(self, con: DraftDuelConfig) -> bool:
+        """队员：等「等待中」消失，再等选人页；等待期间每秒清 stuck，避免 60 秒无操作被判卡死。"""
+        wait_seconds = (con.limit_time.hour * 3600 + con.limit_time.minute * 60
+                        + con.limit_time.second)
+        timer = Timer(wait_seconds).start()
+        while not timer.reached():
+            self.device.stuck_record_clear()
             self.screenshot()
-
-    def _switch_draft_friend_class(self, index, expected):
-        off = getattr(self, f'I_FLAG_{index + 1}_OFF')
-        on = getattr(self, f'I_FLAG_{index + 1}_ON')
-        if self.ui_click_until_appear_or_timeout(off, on, interval=1.2, timeout=3):
-            return True
-        # 协斗面板的选中图样可能不同；用文字复核后按对应位置点击。
-        self.screenshot()
-        rule = getattr(self, f'O_F_LIST_{index + 1}')
-        text = (rule.ocr(self.device.image) or '').replace(' ', '').replace('、', '')
-        if self._normalize_friend_class_name(text) != expected:
-            return False
-        self.click(rule)
-        return True
-
-    def _select_recent_mode_friends(self, friend_class, friend_list, selected_set):
-        if '最近' not in friend_class:
-            return False
-        index = friend_class.index('最近')
-        self._select_draft_tab_friends(index, '最近', friend_list, selected_set)
-        return True
-
-    def _select_auto_mode_friends(self, friend_class, friend_list, selected_set):
-        for index, name in enumerate(friend_class):
-            if len(selected_set) == len(friend_list):
+            if not self.appear(self.I_MEMBERS_AWAIT):
                 break
-            if name:
-                self._select_draft_tab_friends(index, name, friend_list, selected_set)
-
-    def _select_draft_tab_friends(self, index, name, friend_list, selected_set):
-        if self._switch_draft_friend_class(index, name):
-            time.sleep(0.5)
-            self._select_current_page_friends(friend_list, selected_set)
-
-    def _confirm_invite_and_validate(self, selected_set, friend_list, confirm_rule=None):
-        # 邀请面板卡住时交回外层重试，避免一直点同一个确认按钮。
-        clicked = self.ui_click_until_disappear(confirm_rule or self.I_INVITE_ENSURE,
-                                                timeout=5, max_clicks=3)
-        return clicked and len(selected_set) == len(friend_list)
-
-    def _dismiss_draft_lobby_overlay(self):
-        """大厅背景可透过最终番胜或奖励页，优先点掉遮罩再处理大厅。"""
-        if self.appear(self.I_FIGHT_STATISTIC):
-            if self._read_statistic_result() is None:
-                return True
-            self._resolve_statistic_result()
-        if not (any(self.appear(rule) for rule in
-                    (self.I_FIGHT_RESULT, self.I_DRAFT_SHARE, self.I_FIGHT_STATISTIC))
-                or page_reward.recognizer.evaluate(self)):
+            self.device.sleep(1.0)
+        if self.appear(self.I_MEMBERS_AWAIT):
             return False
-        logger.info('DraftDuel lobby result/reward overlay detected; dismiss before lobby actions')
-        self._click_draft_settlement_continue()
+
+        timer = Timer(120).start()
+        while not timer.reached():
+            self.device.stuck_record_clear()
+            self.screenshot()
+            if self.appear(self.I_SELECTION_PAGE):
+                return True
+            self.device.sleep(1.0)
+        return False
+
+    def _invite_teammate(self) -> bool:
+        """点大厅的邀请位，复用 GeneralInvite 的好友面板逻辑。"""
+        if self.config.draft_duel.draft_duel_config.match_mode == DraftMatchMode.SOLO:
+            return True
+        config = self.config.draft_duel.invite_config
+        if not config.friend_list_v:
+            logger.warning('DraftDuel: no friend configured for captain')
+            return False
+
+        self.screenshot()
+        if (not self.appear(self.I_INVITE_ENSURE)
+                and not self.appear_then_click(self.I_INVITATION, interval=1)):
+            logger.warning('DraftDuel: invite button not found')
+            return False
+        if not self._wait_invite_panel():
+            logger.warning('DraftDuel: invite panel did not become ready')
+            return False
+        if not self.invite_friends(config, open_invite=False):
+            logger.warning('DraftDuel: invite friend failed')
+            return False
+        return self._wait_teammate()
+
+    def _wait_invite_panel(self) -> bool:
+        # 普通模板匹配会同时命中亮色和灰色的邀请按钮，等待时要校验亮度。
+        timer = Timer(10).start()
+        while not timer.reached():
+            self.screenshot()
+            if (match_highlight_rule(self.I_INVITE_ENSURE, self.device.image, frame_id=self.device.image_frame_id)
+                    and not self.appear(self.I_I_LOAD)):
+                return True
+        return False
+
+    def _confirm_invite_and_validate(self, selected_set, friend_list, confirm_rule=None) -> bool:
+        if len(selected_set) != len(friend_list):
+            logger.warning('DraftDuel: could not select all configured friends')
+            return False
+        return self.ui_click_until_disappear(
+            confirm_rule or self.I_INVITE_ENSURE, timeout=5, max_clicks=3, confirm_frames=2,
+        )
+
+    def _wait_teammate(self) -> bool:
+        wait_time = self.config.draft_duel.invite_config.wait_time_v
+        if not self._wait_for_invite_indicator_to_clear(self.I_INVITATION, timeout=wait_time.total_seconds()):
+            logger.warning('DraftDuel: wait teammate timeout')
+            return False
+        logger.info('DraftDuel: teammate joined')
         return True
 
-    def _clear_draft_lobby_overlays(self):
-        """有界清理连续遮罩；两张新截图均无结算附页后才允许大厅动作。"""
-        deadline = time.monotonic() + CONTINUE_INVITE_RETRY_SECONDS + 15
-        clear_frames = 0
-        while time.monotonic() < deadline:
-            if self._dismiss_draft_lobby_overlay() is True:
-                clear_frames = 0
-            else:
-                clear_frames += 1
-                if clear_frames >= 2:
-                    return True
-            self.device.stuck_record_clear()
-            time.sleep(0.3)
-            self.screenshot()
-        logger.warning('DraftDuel lobby result/reward overlays did not clear within bounded wait')
-        return False
-
-    def _invite_teammate(self):
-        """打开邀请最多三次；每次先清理附属结算页，再复核邀请面板或入队结果。"""
-        for attempt in range(1, 4):
-            self.screenshot()
-            if not self._clear_draft_lobby_overlays():
-                logger.warning(f'DraftDuel invite attempt {attempt}/3 blocked by result overlay')
-                continue
-            if (self.config.draft_duel.draft_duel_config.match_mode == DraftMatchMode.CAPTAIN
-                    and self.appear(self.I_INVITE_CONTINUE)):
-                self._click_draft_settlement_continue()
-                return True
-            if self.appear(self.I_INVITE_ENSURE):
-                if self.invite_friends(self.config.draft_duel.invite_config, open_invite=False):
-                    self._draft_last_invite_at = time.time()
-                    self._draft_invite_retry_seconds = FIRST_INVITE_RETRY_SECONDS
-                    return True
-                continue
-            if not self.appear(self.I_EMPTY_TEAMMATE) and self.is_in_room(False):
-                return True
-            if not self.appear_then_click(self.I_EMPTY_TEAMMATE, interval=1):
-                logger.warning(f'DraftDuel invite entry not clicked: attempt={attempt}/3')
-                continue
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                self.device.stuck_record_clear()
-                self.screenshot()
-                if self._dismiss_draft_lobby_overlay() is True:
-                    time.sleep(0.3)
-                    continue
-                if self.appear(self.I_INVITE_ENSURE):
-                    if self.invite_friends(self.config.draft_duel.invite_config, open_invite=False):
-                        self._draft_last_invite_at = time.time()
-                        self._draft_invite_retry_seconds = FIRST_INVITE_RETRY_SECONDS
-                        return True
-                    break
-                if not self.appear(self.I_EMPTY_TEAMMATE) and self.is_in_room(False):
-                    return True
-                time.sleep(0.3)
-            logger.warning(f'DraftDuel invite panel not confirmed; retry {attempt}/3')
-        logger.warning('DraftDuel invite failed after 3 attempts')
-        return False
-
-    def is_in_room(self, is_screenshot=True):
-        """为通用邀请提供基础图像判断，详细房间核验留给新流程。"""
-        if is_screenshot:
-            self.screenshot()
-        if self.appear_accept() or self.appear(self.I_INVITE_ENSURE):
-            return False
-        if self.config.draft_duel.draft_duel_config.match_mode == DraftMatchMode.MEMBER:
-            return self.appear(self.I_LOBBY_TEAMMATE_WAIT) or self._member_match_started()
-        if not self._in_draft_lobby():
-            return False
-        return not self.appear(self.I_EMPTY_TEAMMATE)
-
-    def _in_draft_lobby(self) -> bool:
-        """大厅统一使用全局页面标志，业务按钮不作为页面判断。"""
-        return self.appear(GameUiAssets.I_DRAFT_DUEL)
-
-    def _goto_draft_lobby(self) -> bool:
-        """复用全局路径：庭院 -> 町中 -> 协同对弈。"""
-        self.goto_page(page_draft_duel)
-        if not self._clear_draft_lobby_overlays():
-            return False
-        self._observe_duel_lobby()
-        return self._in_draft_lobby()
-
-    def _wait_for_teammate(self) -> bool:
-        """发送邀请后，确认大厅空位消失；邀请面板遮挡不算入房。"""
-        timeout = self.config.draft_duel.invite_config.wait_time_v.total_seconds()
-        deadline = time.monotonic() + timeout
-        while True:
-            # 主动等人由邀请超时管理，避免被设备的无操作计时提前中断。
-            self.device.stuck_record_clear()
-            self.screenshot()
-            if self._dismiss_draft_lobby_overlay() is True:
-                if time.monotonic() >= deadline:
-                    return False
-                time.sleep(0.3)
-                continue
-            in_room = self.is_in_room(False)
-            if in_room and self._cooperation_rooms_ready():
-                logger.info('DraftDuel empty_teammate disappeared; teammate joined')
-                return True
-            if time.monotonic() >= deadline:
-                logger.warning('DraftDuel teammate wait timed out; do not start matching')
-                return False
-            last = getattr(self, '_draft_last_invite_at', None)
-            retry = getattr(self, '_draft_invite_retry_seconds', FIRST_INVITE_RETRY_SECONDS)
-            if not in_room and isinstance(last, (int, float)) and time.time() - last >= retry:
-                # Continue button is gone: retry through the original friend invitation UI.
-                self._draft_last_invite_at = time.time()
-                self._invite_teammate()
-            time.sleep(0.3)
-
-    def _enter_matchmaking(self) -> bool:
-        """队员在当前页面等邀请；队长和单人仍先进入大厅。"""
-        mode = self.config.draft_duel.draft_duel_config.match_mode
-        if mode == DraftMatchMode.MEMBER:
-            self.prepare_battle_cooperation('DraftDuel')
-            return self._wait_member_start()
-        if not self._goto_draft_lobby():
-            return False
-        if mode == DraftMatchMode.CAPTAIN:
-            self.prepare_battle_cooperation('DraftDuel')
-            self.screenshot()
-            if not self._clear_draft_lobby_overlays():
-                return False
-            if self.appear(self.I_EMPTY_TEAMMATE):
-                last = getattr(self, '_draft_last_invite_at', None)
-                retry = getattr(self, '_draft_invite_retry_seconds', FIRST_INVITE_RETRY_SECONDS)
-                recent = isinstance(last, (int, float)) and time.time() - last < retry
-                if not recent and not self._invite_teammate():
-                    return False
-            if not self._wait_for_teammate():
-                self._finish_invite_wait_timeout()
-                return False
-        if not self.wait_until_appear(self.I_LOBBY_BATTLE, wait_time=5):
-            return False
-        if not self._in_draft_lobby():
-            return False
-        # 等待按钮期间队友可能离开，点击前再检查一次。
-        if mode == DraftMatchMode.CAPTAIN and not self.is_in_room(False):
-            return False
-        clicked = bool(self.appear_then_click(self.I_LOBBY_BATTLE, interval=1))
-        if clicked:
-            logger.info(f'DraftDuel {mode.value}: clicked lobby_battle')
-        return clicked
-
-    def _member_match_started(self) -> bool:
-        """以明确的选人/战斗标志确认开始，不把等待标志漏识别当开战。"""
-        if self.appear(self.I_LOBBY_TEAMMATE_WAIT):
-            return False
-        return self._is_draft_selection_page() or any(self.appear(rule) for rule in (
-            self.I_SELECT_1,
-            self.I_SELECT_2,
-            self.I_SELECT_3,
-            self._battle_info_rule(),
-            GeneralBattleAssets.I_PREPARE_HIGHLIGHT,
-            GeneralBattleAssets.I_PREPARE_DARK,
-        ))
-
-    def _wait_member_start(self) -> bool:
-        """在当前页面接收通用邀请，入队后最多等待队长开战 600 秒。"""
-        deadline = time.monotonic() + self.MEMBER_START_TIMEOUT
-        waiting_seen = False
+    def _wait_for_invite_indicator_to_clear(self, indicator, timeout: float) -> bool:
+        timer = Timer(timeout).start()
         while True:
             self.device.stuck_record_clear()
             self.screenshot()
-            if self._dismiss_draft_lobby_overlay() is True:
-                if time.monotonic() >= deadline:
-                    self._finish_member_wait_timeout()
-                time.sleep(0.3)
-                continue
-            if self._member_match_started():
-                logger.info('DraftDuel captain started; member entered draft or battle')
+            if not self.appear(indicator):
                 return True
-            now = time.monotonic()
-            if self.appear(self.I_LOBBY_TEAMMATE_WAIT) and not waiting_seen:
-                waiting_seen = True
-                deadline = now + self.MEMBER_START_TIMEOUT
-                logger.info('DraftDuel lobby_teammate_wait detected; wait for captain up to 600s')
-            if now >= deadline:
-                self._finish_member_wait_timeout()
+            if timer.reached():
+                return False
+            self.device.sleep(0.3)
+
+    def _ensure_draft_lobby(self) -> bool:
+        """一局结束后可能已经回主界面：先导航回协同大厅。"""
+        self.screenshot()
+        if (self.appear(self.I_LOBBY_TITLE)
+                or self.appear(self.I_NEW_MATCH)
+                or self.appear(self.I_DRAFT_DUEL_COMPLETED_HALL)
+                or self.appear(self.I_START)):
+            return True
+        logger.info('DraftDuel: not in draft lobby, goto draft duel page')
+        try:
+            self.goto_page(page_draft_duel)
+        except Exception as e:
+            logger.warning(f'DraftDuel: goto draft lobby failed: {e}')
+            return False
+        self.screenshot()
+        return (self.appear(self.I_LOBBY_TITLE)
+                or self.appear(self.I_NEW_MATCH)
+                or self.appear(self.I_DRAFT_DUEL_COMPLETED_HALL)
+                or self.appear(self.I_START))
+
+    def _wait_selection_after_match(self) -> bool:
+        """点战后等选人页；只有确认匹配结束并回到大厅才重试。"""
+        timeout = self.config.draft_duel.draft_duel_config.match_wait_seconds
+        timer = Timer(timeout).start()
+        attempts = 1
+        saw_matching = False
+        while not timer.reached():
+            self.device.stuck_record_clear()
+            self.screenshot()
+            if self.appear(self.I_SELECTION_PAGE):
+                return True
+            if self.appear(self.I_WAIT_FOR_MATCH):
+                saw_matching = True
+                self.device.sleep(1.0)
+                continue
+            if saw_matching and self.appear(self.I_NEW_MATCH):
+                if attempts >= 3:
+                    return False
+                if self.appear_then_click(self.I_START, interval=1):
+                    attempts += 1
+                    saw_matching = False
+                    timer.reset()
+                    logger.info(f'DraftDuel: returned to lobby, match attempt {attempts}/3')
+            self.device.sleep(0.5)
+        return False
+
+    def _start_round(self) -> bool:
+        """点「战」：新局先进选式神，已选好阵容则不再选。"""
+        # 一局结束的奖励/番胜/共用结算面板可能盖住「新局」，先按图片逐页点掉
+        for _ in range(8):
+            self.screenshot()
+            # 先按图片清结算/奖励弹窗，否则会盖住「新局」和加号
+            if self._handle_settlement_pages():
+                self.device.sleep(1.0)
+                continue
+            if self.appear(self.I_NEW_MATCH):
+                break
+            break
+
+        if (self.config.draft_duel.draft_duel_config.match_mode != DraftMatchMode.SOLO
+                and self.appear(self.I_INVITATION)):
+            logger.info('DraftDuel: re-invite teammate for next match')
+            if not self._invite_teammate():
+                logger.warning('DraftDuel: re-invite teammate failed')
+                return False
+            self.wait_until_appear(self.I_NEW_MATCH, wait_time=10)
+
+        if self.appear(self.I_NEW_MATCH):
+            logger.info('DraftDuel: new match, enter selection')
+            if not self.appear_then_click(self.I_START, interval=1):
+                logger.warning('DraftDuel: click start failed')
+                return False
+            if not self._wait_selection_after_match():
+                logger.warning('DraftDuel: selection page not found')
+                return False
+            if not self._draft_phase():
+                return False
+            self._duel_share_write(self.picked_roles)
+            self._battle_mate_names = self._duel_share_read_mate()
+            # 详细页暂时不打开：速度/防御对上阵决策影响很小，名字用 picked_roles 即可
+            # 后面要用时再放开 self._read_lineup_detail()
+            return self._start_fielding()
+
+        logger.warning('DraftDuel: unknown lobby state, stop')
+        return False
+
+    def _wait_accept_invite(self, con: DraftDuelConfig, timeout: float | None = None) -> bool:
+        # 队员等邀请默认用 limit_time；第二局起只等 120 秒，队长不打就退出
+        wait_seconds = (timeout if timeout is not None
+                        else con.limit_time.hour * 3600 + con.limit_time.minute * 60
+                        + con.limit_time.second)
+        timer = Timer(wait_seconds).start()
+        while True:
+            self.device.stuck_record_clear()
+            self.screenshot()
             if self.appear_accept():
-                # 每次接受操作有界，截图轮询继续负责等人及处理总超时。
-                self.check_then_accept(
-                    timeout=min(5, deadline - now),
-                    default_invite=self.config.draft_duel.invite_config.default_invite,
-                )
-            time.sleep(0.3)
+                logger.info('DraftDuel: invite popup found')
+                return self._accept_invite_popup()
+            if timer.reached():
+                return False
+            self.device.sleep(1)
+
+    def _accept_invite_popup(self) -> bool:
+        default_invite = self.config.draft_duel.invite_config.default_invite
+        timer = Timer(30).start()
+        while not timer.reached():
+            self.screenshot()
+            if not self.appear_accept() and not self.appear(self.I_GI_SURE):
+                return True
+            if default_invite and self.appear_then_click(self.I_I_NO_DEFAULT, interval=1):
+                continue
+            if self.appear_then_click(self.I_GI_SURE, interval=1):
+                continue
+            if default_invite and self.appear_then_click(self.I_I_ACCEPT_DEFAULT, interval=1):
+                continue
+            if self.appear_then_click(self.I_I_ACCEPT, interval=1) or \
+                    self.appear_then_click(self.I_I_ACCEPT_APPRENTICE, interval=1):
+                continue
+            self.device.sleep(0.5)
+        return not self.appear_accept()
+
+    def _switch_friend_class(self, index: int) -> None:
+        """覆盖 GeneralInvite 的页签切换。"""
+        flags = (self.I_FLAG_1_OFF, self.I_FLAG_2_OFF, self.I_FLAG_3_OFF, self.I_FLAG_4_OFF)
+        if not 0 <= index < len(flags):
+            return
+        flag = flags[index]
+        timer = Timer(8).start()
+        while not timer.reached():
+            self.screenshot()
+            if not self.appear(flag):
+                return
+            self.appear_then_click(flag, interval=1)
+        logger.warning(f'DraftDuel: switch friend class {index} timeout')

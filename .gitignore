@@ -305,3 +305,4 @@ dataset/
 /data/DraftDuel/
 /data/cooperation/
 /tasks/DraftDuel/fight_result/
+/tasks/DraftDuel/model/*.onnx

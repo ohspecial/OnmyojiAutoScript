@@ -1,120 +1,214 @@
-"""协同对弈：战斗标志防抖与结算。"""
+"""战斗等待、胜负结算及后续小局调度。"""
+
 import time
 
+from module.base.timer import Timer
 from module.logger import logger
-from tasks.DraftDuel.config import DraftMatchMode
-from tasks.DraftDuel.strategy import battle_stats
-from tasks.DraftDuel.runtime.invitation import CONTINUE_INVITE_RETRY_SECONDS
-from tasks.GameUi.default_pages import page_reward, random_click
 
 
 class DraftDuelBattleMixin:
     BATTLE_END_ABSENCE = 2.0
 
-    def _click_draft_settlement_continue(self):
-        """Only captain sends the next invitation; member dismisses and waits."""
-        settings = getattr(getattr(self, 'config', None), 'draft_duel', None)
-        mode = settings.draft_duel_config.match_mode if settings else None
-        if mode == DraftMatchMode.CAPTAIN and self.appear(self.I_INVITE_CONTINUE):
-            last = getattr(self, '_draft_last_invite_at', None)
-            if isinstance(last, (int, float)) and time.time() - last < CONTINUE_INVITE_RETRY_SECONDS:
-                return
-            if self.appear_then_click(self.I_INVITE_CONTINUE, interval=CONTINUE_INVITE_RETRY_SECONDS):
-                self._draft_last_invite_at = time.time()
-                self._draft_invite_retry_seconds = CONTINUE_INVITE_RETRY_SECONDS
+    def _run_finished(self) -> bool:
+        return getattr(self, '_run_wins', 0) >= 6 or getattr(self, '_run_losses', 0) >= 2
+
+    def _count_result(self, result: str):
+        if getattr(self, '_result_counted', False):
             return
-        self.click(random_click(ltrb=(True, False, True, False)))
+        self._result_counted = True
+        self._battle_count = getattr(self, '_battle_count', 0) + 1
+        if result == 'win':
+            self._run_wins = getattr(self, '_run_wins', 0) + 1
+        else:
+            self._run_losses = getattr(self, '_run_losses', 0) + 1
+        logger.info(f'DraftDuel: result {self._run_wins}W{self._run_losses}L')
+        if getattr(self, '_match_record', None):
+            self._match_record.record_battle_result(result)
+        if self._run_finished():
+            # 6 胜或 2 负：先标记本局结束，避免再去点“战”开下一场
+            self._match_ended = True
 
-    def _read_statistic_result(self):
-        """Called only after statistic is recognized; ambiguous templates wait."""
-        win = bool(self.appear(self.I_FIGHT_WIN))
-        lose = bool(self.appear(self.I_FIGHT_LOSE))
-        if win == lose:
-            return None
-        result = 'win' if win else 'loss'
-        if result != getattr(self, '_draft_small_game_result', None):
-            logger.info(f'DraftDuel statistic result: {result}')
-        self._draft_small_game_result = result
-        return result
+    def _click_rule(self, rule, prefix: str) -> bool:
+        """按规则中心点击，但每次用唯一 control_name，避免连点保护。"""
+        x, y, w, h = rule.roi_front
+        name = f'{prefix}_{int(time.monotonic() * 1000) % 1000000}'
+        return self.device.click(x + w // 2, y + h // 2, control_name=name)
 
-    def _resolve_statistic_result(self):
-        result = getattr(self, '_draft_small_game_result', None)
-        pending = getattr(self, '_pending_battle_stats', None)
-        if result and pending and self._can_record_stats():
-            from tasks.DraftDuel.strategy import battle_stats
-            battle_stats.resolve_result(pending['event_id'], result, None)
-            self._pending_battle_stats = None
-            self._save_draft_checkpoint('settlement')
+    def _handle_settlement_pages(self) -> bool:
+        """胜利/失败/共用结算/奖励页逐页点 continue。
 
-    def _confirm_small_game_end(self):
-        if getattr(self, '_draft_end_recorded', False):
-            self._resolve_statistic_result()
-            return
-        self.device.click_record_clear()
-        self.draft_finished_small_games = getattr(self, 'draft_finished_small_games', 0) + 1
-        self._draft_round_had_battle = True
-        self._record_small_game_stats()
-        self._resolve_statistic_result()
-        self._draft_end_recorded = True
-        self._save_draft_checkpoint('settlement')
-        logger.info(f'DraftDuel small game ended: {self.draft_finished_small_games}')
+        胜利页 1 可能不出现；出现则后面一定跟胜利页 2。
+        失败只有失败页 2。最后是共用结算页和奖励页。
+        """
+        if self.appear(self.I_WIN_1):
+            self._count_result('win')
+            self._click_rule(self.C_CONTINUE, 'dd_continue')
+            return True
+        if self.appear(self.I_WIN_2):
+            self._count_result('win')
+            self._click_rule(self.C_CONTINUE, 'dd_continue')
+            return True
+        if self.appear(self.I_LOSS_2):
+            self._count_result('loss')
+            self._click_rule(self.C_CONTINUE, 'dd_continue')
+            return True
+        if self.appear(self.I_SETTLEMENT_0_4):
+            # 两个红 X 的结算页：已经二败出局；阈值 0.95 避免大厅 0-4 番胜误匹配
+            if getattr(self, '_run_losses', 0) < 2:
+                self._run_losses = 2
+                if (getattr(self, '_match_record', None)
+                        and not getattr(self, '_result_counted', False)):
+                    self._match_record.record_battle_result('loss')
+            self._match_ended = True
+            logger.info(f'DraftDuel: 0-4 settlement -> 2 losses, {self._run_wins}W2L')
+            self._click_rule(self.C_CONTINUE, 'dd_continue')
+            return True
+        if self.appear(self.I_SGARED_ENDING_01):
+            self._click_rule(self.C_CONTINUE, 'dd_continue')
+            return True
+        if self.appear(self.I_REWARD):
+            self._reward_seen = True
+            self._click_rule(self.C_CONTINUE, 'dd_continue')
+            return True
+        if any(self.appear(rule) for rule in (
+                self.I_DRAFT_SHARE, self.I_FIGHT_STATISTIC, self.I_FIGHT_RESULT)):
+            self._click_rule(self.C_CONTINUE, 'dd_continue')
+            return True
+        return False
 
-    def _battle_and_settlement(self):
-        """标志持续消失才等待结算；真实结算页面确认结束，重现则恢复战斗。"""
-        seen = getattr(self, '_draft_battle_seen', False)
-        settling = getattr(self, '_draft_resume_phase', '') == 'settlement'
-        absent_since, absent = None, 0
-        battle_clicks_reset = False
-        deadline = time.monotonic() + (120 if settling else self.SMALL_GAME_BATTLE_WINDOW)
-        while True:
+    def _clear_final_panel(self) -> bool:
+        """大厅 1 番胜/两个 X 面板：点一次继续。"""
+        self.screenshot()
+        if self.appear(self.I_SETTLEMENT_0_4):
+            logger.info('DraftDuel: final lobby panel, click continue')
+            self._click_rule(self.C_CONTINUE, 'dd_continue')
+            self.device.sleep(1.0)
+            return True
+        return False
+
+    def _dismiss_settlement(self) -> bool:
+        """结算页：优先按胜利/失败/共用结算/奖励图片点 continue，最后 OCR 兜底。"""
+        if self._handle_settlement_pages():
+            return True
+        try:
+            results = self.O_SCREEN.detect_and_ocr(self.device.image)
+        except Exception:
+            results = []
+        for item in results:
+            text = str(item.ocr_text or '').strip()
+            if text in ('确定', '確定', '点击屏幕继续', '點擊屏幕繼續'):
+                x, y = item.box.mean(axis=0)
+                self.device.click(int(x), int(y),
+                                  control_name=f'dd_settle_ok_{int(time.monotonic()*1000)%100000}')
+                return True
+        return False
+
+    def _wait_battle_return(self, timeout: float = 3600) -> bool:
+        """打完一局（6胜或2负）：处理上阵、结算、下一场战斗。"""
+        names = getattr(self, '_battle_detail', None) or self.picked_roles
+        timer = Timer(timeout).start()
+        final_lobby_frames = 0
+        final_settlement_timer = None
+        battle_seen = False
+        battle_absent_since = None
+        battle_absent_frames = 0
+        while not timer.reached():
             self.device.stuck_record_clear()
             self.screenshot()
             now = time.monotonic()
+            if self._run_finished():
+                if final_settlement_timer is None:
+                    final_settlement_timer = Timer(120).start()
+                elif final_settlement_timer.reached():
+                    logger.warning('DraftDuel: 最终结算120秒内未返回大厅')
+                    return False
             if self.appear(self._battle_info_rule()):
-                # 上阵阶段可能已设置 seen；仍在本阶段首次见到战斗时清除跨局点击。
-                if not battle_clicks_reset:
-                    self.device.click_record_clear()
-                    battle_clicks_reset = True
-                if not seen or settling:
-                    deadline = now + self.SMALL_GAME_BATTLE_WINDOW
-                    logger.info('DraftDuel entered/resumed small-game battle; wait window=300s')
-                elif now >= deadline:
-                    deadline = now + self.SMALL_GAME_BATTLE_WINDOW
-                    logger.info('DraftDuel still in battle after 300s; extend another 300s')
-                self._sync_draft_state()
-                self._draft_round_had_battle = True
-                self._draft_battle_seen = True
-                seen, settling = True, False
-                absent_since, absent = None, 0
-                self._save_draft_checkpoint('battle')
-            else:
-                if seen and not settling:
-                    absent_since = now if absent_since is None else absent_since
-                    absent += 1
-                    if absent >= 2 and now - absent_since >= self.BATTLE_END_ABSENCE:
-                        settling = True
-                        deadline = now + 120
-                        self._save_draft_checkpoint('settlement')
-                if settling:
-                    pages = (self.I_DRAFT_SHARE, self.I_FIGHT_RESULT)
-                    if self.appear(self.I_FIGHT_STATISTIC):
-                        if self._read_statistic_result() is not None:
-                            self._confirm_small_game_end()
-                            self._click_draft_settlement_continue()
-                    elif (page_reward.recognizer.evaluate(self)
-                            or any(self.appear(rule) for rule in pages)):
-                        self._confirm_small_game_end()
-                        self._click_draft_settlement_continue()
-                    elif self.appear(self.I_WAIT_FIGHT_LOBBY):
-                        self._confirm_small_game_end()
-                        self._observe_duel_lobby()
-                        return 'lobby'
-                    elif self._is_draft_rank_page():
-                        self._confirm_small_game_end()
-                        self._observe_victory_count()
-                        self._save_draft_checkpoint('rank')
-                        return 'rank'
-                if now >= deadline and (settling or not seen):
-                    logger.warning('DraftDuel battle/settlement made no confirmed progress')
-                    return None
-            time.sleep(0.3)
+                self._battle_fielded = False
+                if not battle_seen:
+                    logger.info('DraftDuel: battle page detected, waiting for battle to finish')
+                battle_seen = True
+                battle_absent_since = None
+                battle_absent_frames = 0
+                self.device.sleep(0.5)
+                continue
+            if battle_seen:
+                if battle_absent_since is None:
+                    battle_absent_since = now
+                battle_absent_frames += 1
+                if battle_absent_frames < 2 or now - battle_absent_since < self.BATTLE_END_ABSENCE:
+                    self.device.sleep(0.5)
+                    continue
+                logger.info('DraftDuel: battle page absent, checking settlement')
+                battle_seen = False
+                battle_absent_since = None
+                battle_absent_frames = 0
+
+            if self._handle_settlement_pages():
+                final_lobby_frames = 0
+                self.device.sleep(0.3)
+                continue
+
+            if (self._run_finished() or getattr(self, '_first_lineup_done', False)
+                    or getattr(self, '_battle_count', 0) > 0):
+                in_lobby = self._is_new_round_lobby()
+                final_lobby_frames = final_lobby_frames + 1 if in_lobby else 0
+                if final_lobby_frames >= 2:
+                    if not self._run_finished():
+                        logger.warning('DraftDuel: 胜负计数不完整，但已确认新大轮大厅，结束上一盘')
+                    logger.info('DraftDuel: 结算已清理，确认返回大厅')
+                    return True
+                if in_lobby:
+                    self.device.sleep(0.5)
+                    continue
+
+            if self._run_finished():
+                self.device.sleep(0.5)
+                continue
+
+            auto_ready = self._ensure_lobby_auto_form()
+            if self._prep_visible(full_fallback=False):
+                self._result_counted = False
+                if not getattr(self, '_battle_fielded', False):
+                    self._battle_fielded = True
+                    if self._use_auto_form():
+                        if getattr(self, '_match_record', None):
+                            self._match_record.record_auto_battle()
+                        if not self._auto_form_field():
+                            return False
+                    else:
+                        if not self._field_battle_lineup(names):
+                            logger.warning('DraftDuel: fielding failed')
+                            return False
+                        if not getattr(self, '_field_interrupted_by_settlement', False):
+                            self._first_lineup_done = True
+                self.device.sleep(1.0)
+                continue
+            self._battle_fielded = False
+
+            if self.appear(self.I_START):
+                if not auto_ready:
+                    if self._auto_wait_timer is None:
+                        self._auto_wait_timer = Timer(600).start()
+                    if self._auto_wait_timer.reached():
+                        logger.warning('DraftDuel: automatic deployment readiness timeout')
+                        return False
+                    self.device.sleep(0.5)
+                    continue
+                self._auto_wait_timer = None
+                if self._configured_role() == 'captain':
+                    if self._use_auto_form() and not self._first_battle_waited:
+                        logger.info('DraftDuel: 首局结束，队长在大厅等待3秒')
+                        self.device.sleep(3)
+                        self._first_battle_waited = True
+                        self.screenshot()
+                        if (not self.appear(self.I_START) or self._is_new_round_lobby()
+                                or not self._ensure_lobby_auto_form()):
+                            continue
+                    self._result_counted = False
+                    self._battle_fielded = False
+                    self.appear_then_click(self.I_START, interval=1)
+                self.device.sleep(0.5)
+                continue
+            self.device.sleep(0.5)
+        logger.warning('DraftDuel: battle timeout')
+        return False

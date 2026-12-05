@@ -1,210 +1,300 @@
-"""协同对弈：selection。"""
+"""选人轮次、队友推荐及策略选择。"""
 
 import re
 import time
-from pathlib import Path
+
+from module.base.timer import Timer
 from module.logger import logger
-from tasks.DraftDuel.strategy import normalize_name
-from tasks.DraftDuel.config import DraftMatchMode
+from tasks.DraftDuel.strategy import CATALOG, rank_picks, normalize_name
+from tasks.DraftDuel.matrix import joint_draft_choices
+from tasks.DraftDuel.runtime.model_policy import recommend_pick
+from tasks.DraftDuel.runtime.panel_reader import (
+    format_card_panel,
+    is_panel_expanded,
+    read_offer_panels,
+)
 
 
 class DraftDuelSelectionMixin:
-    SHIKIGAMI_DETAILS_DIR = Path(__file__).resolve().parents[1] / 'fight_result'
-
-    def _capture_selection_details(self, number) -> bool:
-        """每次选人展开所有详情，图标消失后保存一张；不关闭详情。"""
-        captured = getattr(self, '_draft_detail_capture_rounds', None)
-        if captured is None:
-            captured = self._draft_detail_capture_rounds = set()
-        if number in captured:
-            return True
-        deadline = time.monotonic() + 10
-        while True:
-            self.device.stuck_record_clear()
+    def _draft_phase(self) -> bool:
+        """选满五位式神；是否等待队友推荐由配置决定。"""
+        logger.hr('Draft selection', 2)
+        use_recommendation = self.config.draft_duel.draft_duel_config.use_teammate_recommendation
+        logger.info(f'DraftDuel: teammate recommendation={use_recommendation}')
+        picked = set()
+        self.picked_roles = []
+        self._team = []
+        self._team_details = []
+        self._draft_offer_details = []
+        self._draft_panel_round = None
+        self._draft_started_at = time.time()
+        self._draft_exchange_waited = set()
+        self._draft_share_write([])
+        last_hint = None
+        timer = Timer(300).start()
+        while not timer.reached():
             self.screenshot()
-            # 阶段或选人次数变化时，不能把下一阶段的画面当作本次详情。
-            if (not self._is_draft_selection_page() or
-                    self._parse_select_number(self.O_SELECT_NUMBER.ocr(self.device.image)) != number):
-                return False
-            if not self.appear(self.I_SHIKIGAMI_DETAILS):
-                instance = re.sub(r'[^\w-]', '_', str(getattr(self.config, 'config_name', 'draft')))
-                folder = self.SHIKIGAMI_DETAILS_DIR
-                try:
-                    folder.mkdir(parents=True, exist_ok=True)
-                    path = folder / f'{instance}_{time.time_ns()}_pick{number}_details.png'
-                    self.device.image_save(str(path))
-                except OSError as exc:
-                    logger.warning(f'DraftDuel cannot save selection details: {exc}')
-                    return False
-                captured.add(number)
-                logger.info(f'DraftDuel pick {number} details screenshot saved: {path}')
+            if self.appear(self.I_DRAFT_DUEL_COMPLETED_HALL):
+                logger.info('DraftDuel: selection finished')
+                logger.info(f'DraftDuel: lineup {self.picked_roles}')
+                if getattr(self, '_match_record', None):
+                    mate_snap = self._draft_share_read_snapshot()
+                    self._match_record.record_draft(
+                        self.picked_roles,
+                        self._duel_share_read_mate(),
+                        own_details=self._team_details,
+                        mate_details=mate_snap.get('own_details'),
+                    )
+                if not self._bind_lobby_faces():
+                    self.device.sleep(0.3)
+                    continue
                 return True
-            if time.monotonic() >= deadline:
-                logger.warning(f'DraftDuel pick {number} details icons remain after 10s')
-                return False
-            self.appear_then_click(self.I_SHIKIGAMI_DETAILS, interval=0.3)
-            time.sleep(0.3)
+            if not self.appear(self.I_SELECTION_PAGE):
+                self.device.sleep(0.5)
+                continue
 
-    def _selection_cooperation_enabled(self):
-        settings = getattr(getattr(self, 'config', None), 'draft_duel', None)
-        return bool(settings and settings.draft_duel_config.match_mode != DraftMatchMode.SOLO and
-                    settings.invite_config.cooperation_script.strip())
+            role_text = self._ocr_text(self.O_HINT_ROLE)
+            time_text = self._ocr_text(self.O_HINT_TIME)
+            index = self._parse_pick_index(role_text)
+            seconds = self._parse_seconds(time_text)
+            hint = (index, seconds)
+            if hint != last_hint:
+                logger.info(
+                    f'DraftDuel: pick={index}, hint=[{role_text}] [{time_text}], {seconds}s'
+                )
+                last_hint = hint
+
+            if not 1 <= index <= self.TOTAL_PICKS or index in picked:
+                self.device.sleep(0.5)
+                continue
+            self._draft_round = index
+            # 推荐等待期间也先公开候选，供另一端策略使用。
+            self._draft_offers = [normalize_name(self._role_name(slot)) for slot in range(3)]
+            self._ensure_and_read_offer_panels(index, seconds)
+            self._draft_share_write(
+                self._team,
+                self._draft_offers,
+                index,
+                own_details=self._team_details,
+                offer_details=self._draft_offer_details,
+            )
+            if index not in self._draft_exchange_waited and (seconds <= 0 or seconds > 3):
+                self._draft_exchange_waited.add(index)
+                # 只给同机消息一个短暂交换窗口，不等待人工推荐或长期阻塞选卡。
+                for _ in range(5):
+                    snapshot = self._draft_share_read_snapshot()
+                    if snapshot.get('round') == index and snapshot.get('offers'):
+                        break
+                    self.device.sleep(0.2)
+            # 直接策略模式不依赖倒计时 OCR，候选识别成功即可选择。
+            if use_recommendation and not 0 < seconds <= self.RECOMMEND_HIGH:
+                self.device.sleep(0.5)
+                continue
+
+            slot = self._choose_draft_slot(seconds)
+            if slot is None:
+                if seconds > self.RECOMMEND_LOW or seconds <= 0:
+                    # 等推荐，或候选/倒计时尚未识别完整，下一帧继续尝试。
+                    self.device.sleep(0.5)
+                    continue
+                # 到策略阶段仍无法选卡：不退出，等系统倒计时结束自动选，
+                # 否则任务提前结束，调度器会把队伍带走
+                logger.warning(f'DraftDuel: pick {index} wait auto select')
+                if self._wait_pick_change(index, timeout=seconds + 2):
+                    self.picked_roles.append('')
+                    picked.add(index)
+                    logger.info(f'DraftDuel: pick {index} auto selected')
+                    continue
+                logger.warning('DraftDuel: pick did not advance after countdown')
+                return False
+
+            raw_name = self._role_name(slot)
+            name = normalize_name(raw_name) or raw_name
+            if name != raw_name:
+                logger.info(f'DraftDuel: normalize name {raw_name!r} -> {name!r}')
+            self.click(self._choose_slots()[slot], interval=1)
+            if not self._wait_pick_change(index):
+                logger.warning('DraftDuel: pick did not advance, retry')
+                self.device.sleep(1)
+                continue
+            self.picked_roles.append(name)
+            self._team.append(name)
+            chosen_detail = None
+            if self._draft_offer_details and slot < len(self._draft_offer_details):
+                chosen_detail = dict(self._draft_offer_details[slot])
+                chosen_detail['name'] = name
+                self._team_details.append(chosen_detail)
+            if getattr(self, '_match_record', None):
+                self._match_record.record_draft_pick(
+                    index,
+                    self._draft_offers,
+                    name,
+                    offer_details=self._draft_offer_details,
+                    chosen_detail=chosen_detail,
+                )
+            self._draft_share_write(self._team, own_details=self._team_details)
+            logger.info(f'DraftDuel: pick {index} slot {slot + 1} -> {name}')
+            picked.add(index)
+            self.device.sleep(1)
+        logger.warning('DraftDuel: selection timeout')
+        return False
+
+    def _wait_pick_change(self, index: int, timeout: float = 3) -> bool:
+        timer = Timer(timeout).start()
+        while not timer.reached():
+            self.screenshot()
+            text = self._ocr_text(self.O_HINT_ROLE)
+            if self._parse_pick_index(text) != index:
+                return True
+            self.device.sleep(0.5)
+        return False
+
+    def _choose_slots(self):
+        return (self.C_CHOOSE_1, self.C_CHOOSE_2, self.C_CHOOSE_3)
+
+    def _ensure_and_read_offer_panels(self, index: int, seconds: int) -> list[dict]:
+        """点击任意放大镜展开三卡 8 维面板并识别面板与御魂（每轮只展开识别一次）。"""
+        if (getattr(self, '_draft_panel_round', None) == index
+                and getattr(self, '_draft_offer_details', None)
+                and all(item.get('complete') for item in self._draft_offer_details)):
+            return self._draft_offer_details
+        if 0 < seconds <= 2:
+            return getattr(self, '_draft_offer_details', []) or []
+        try:
+            expanded = is_panel_expanded(self.device.image, self._ocr_crop)
+            if not expanded:
+                for toggle in (self.C_PANEL_TOGGLE_1, self.C_PANEL_TOGGLE_2):
+                    self.click(toggle, interval=0.4)
+                    self.device.sleep(0.35)
+                    self.screenshot()
+                    if is_panel_expanded(self.device.image, self._ocr_crop):
+                        expanded = True
+                        break
+            if not expanded:
+                logger.warning(f'DraftDuel: pick {index} failed to expand offer panels')
+                return []
+            details = read_offer_panels(self.device.image, self._ocr_crop, names=self._draft_offers)
+            self._draft_offer_details = details
+            self._draft_panel_round = index
+            for card in details:
+                logger.info(f'DraftDuel: pick {index} slot {card["slot"] + 1} panel: {format_card_panel(card)}')
+            return details
+        except Exception as e:
+            logger.warning(f'DraftDuel: pick {index} offer panel read failed: {e}')
+            return []
+
+    def _role_name(self, slot: int) -> str:
+        """读三张卡里对应位置的名字。"""
+        rules = (self.O_ROLE_1, self.O_ROLE_2, self.O_ROLE_3)
+        name = self._ocr_text(rules[slot])
+        if not name:
+            logger.warning(f'DraftDuel: role {slot + 1} name OCR empty')
+        return name
+
+    def _choose_draft_slot(self, seconds: int) -> int | None:
+        """关闭推荐时立即策略选卡；开启时保留 30~22 秒的推荐等待窗口。"""
+        if self.config.draft_duel.draft_duel_config.use_teammate_recommendation:
+            slot = self._recommended_slot()
+            if slot is not None or seconds > self.RECOMMEND_LOW:
+                return slot
+        return self._choose_by_strategy()
+
+    def _recommended_slot(self):
+        matches = self.I_RECOMMEND_ROLE.match_all_any(
+            self.device.image, frame_id=self.device.image_frame_id
+        )
+        if not matches:
+            return None
+        # 匹配结果是 (score, x, y, w, h)，按 x 中心归到左中右三张卡
+        slot_centers = (273, 648, 1023)
+        for _, x, y, w, h in matches:
+            center = x + w / 2
+            slot = min(range(3), key=lambda i: abs(center - slot_centers[i]))
+            if abs(center - slot_centers[slot]) <= 150:
+                return slot
+        return None
+
+    def _choose_by_strategy(self):
+        """按矩阵比较三张候选，返回卡槽下标 0~2。"""
+        raw = [self._role_name(slot) for slot in range(3)]
+        names = [normalize_name(name) for name in raw]
+        offers = [name for name in names if name]
+        if not offers:
+            logger.warning(f'DraftDuel: strategy no offers, raw={raw}')
+            return None
+        try:
+            # OCR 可能把未归一化的名字写进队伍，过滤掉图鉴里没有的，避免 KeyError
+            team = [item for item in self._team if item in CATALOG]
+            snapshot = self._draft_share_read_snapshot()
+            mate = snapshot.get('names', [])
+            if getattr(self.config.draft_duel.draft_duel_config, 'use_trained_model', False):
+                role = 'captain' if self.config.draft_duel.draft_duel_config.user_status.value == 'leader' else 'member'
+                same_round = snapshot.get('round') == getattr(self, '_draft_round', None)
+                selected = recommend_pick(
+                    role,
+                    offers,
+                    team,
+                    mate,
+                    offer_details=getattr(self, '_draft_offer_details', None),
+                    own_details=getattr(self, '_team_details', None),
+                    mate_details=snapshot.get('own_details'),
+                    mate_offers=snapshot.get('offers') if same_round else None,
+                    mate_offer_details=snapshot.get('offer_details') if same_round else None,
+                )
+                if selected in names:
+                    logger.info(f'DraftDuel: model selected {selected}, role={role}')
+                    return names.index(selected)
+                logger.warning('DraftDuel: model unavailable, fallback to OAS strategy')
+            ranked = rank_picks(offers, team, mate=mate, team_size=self.TOTAL_PICKS)
+            decision = ranked[0]
+            peer_offers = snapshot.get('offers', [])
+            if (snapshot.get('round') == getattr(self, '_draft_round', None)
+                    and peer_offers and len(snapshot.get('names', [])) == len(team)
+                    and len(offers) == 3):
+                try:
+                    own, peer = joint_draft_choices(offers, team, peer_offers, mate)
+                    decision = next(row for row in ranked if row.name == own)
+                    logger.info(f'DraftDuel: joint draft own={own} mate_expected={peer} '
+                                f'mate_offers={peer_offers}; peer choice is not confirmed')
+                except ValueError as e:
+                    logger.warning(f'DraftDuel: joint draft fallback to known roster: {e}')
+            logger.info(f'DraftDuel: matrix context own={team} mate={mate or "unknown"}')
+            for candidate in ranked:
+                parts = ' '.join(f'{label}{value:+.1f}' for label, value in candidate.score_parts)
+                logger.info(
+                    f'DraftDuel: matrix candidate {candidate.name} total={candidate.score:.1f} '
+                    f'{parts} lineup={candidate.lineup} '
+                    f'reasons={candidate.reasons}'
+                )
+        except Exception as e:
+            logger.warning(f'DraftDuel: strategy failed: {e}')
+            return None
+        try:
+            slot = names.index(decision.name)
+        except ValueError:
+            logger.warning(f'DraftDuel: strategy pick {decision.name} not in {names}')
+            return None
+        logger.info(
+            f'DraftDuel: strategy {decision.name} score={decision.score:.1f} '
+            f'reasons={decision.reasons} souls={decision.suggested_souls}'
+        )
+        return slot
 
     @staticmethod
-    def _parse_select_number(text):
-        text = re.sub(r'\s+', '', text or '')
-        match = re.search(r'请选择第([1-5一二三四五])名(?:角色|式神)', text)
-        if not match:
-            return None
-        return dict(zip('12345一二三四五', (1, 2, 3, 4, 5) * 2))[match[1]]
+    def _parse_pick_index(text: str) -> int:
+        match = re.search(r'第\s*(\d+)', text or '')
+        if match:
+            return int(match.group(1))
+        nums = re.findall(r'\d+', text or '')
+        return int(nums[0]) if nums else 0
 
-    def _log_selection_wait(self, reason):
-        """等待原因变化时记录一次，避免静默等待和逐帧刷屏。"""
-        if getattr(self, '_draft_selection_wait_reason', None) != reason:
-            logger.info(f'DraftDuel selection waiting: {reason}')
-            self._draft_selection_wait_reason = reason
-
-    def _normalize_selection_candidates(self, number, raw_names):
-        """同一轮同一位置连续两帧未知后，才允许排除该候选。"""
-        if getattr(self, '_draft_candidate_round', None) != number:
-            self._draft_candidate_round = number
-            self._draft_candidate_unknown_counts = [0, 0, 0]
-        names = [normalize_name(name) for name in raw_names]
-        counts = self._draft_candidate_unknown_counts
-        for index, name in enumerate(names):
-            counts[index] = 0 if name else counts[index] + 1
-        ready = all(name or counts[index] >= 2 for index, name in enumerate(names))
-        return names, ready
-
-    def _select_shikigami(self) -> bool:
-        """按轮次选人，空位消失确认成功；仅进入等待匹配，不接入战斗。"""
-        if not hasattr(self, 'draft_selected'):
-            self.draft_selected = []
-        confirmed = set(range(1, len(self.draft_selected) + 1))
-        saved = getattr(self, '_draft_selection_pending', None)
-        pending = (saved[0], saved[1], getattr(self, f'I_SELECT_{saved[2]}')) if saved else None
-        absent_frames = 0
-        last_click = 0
-        self._draft_candidate_round = None
-        deadline = time.monotonic() + 600
-        while True:
-            self.device.stuck_record_clear()
-            self.screenshot()
-            self._observe_duel_lobby()
-            cooperating = self._selection_cooperation_enabled()
-            if cooperating:
-                self._sync_draft_state(allow_partial=True)
-                if (self.config.draft_duel.draft_duel_config.match_mode == DraftMatchMode.MEMBER and
-                        self.appear(self.I_LEADER_EXIT)):
-                    self._leave_draft_team('队长已离队', success=False)
-                    return False
-            self._save_draft_checkpoint('select')
-            if self._is_draft_rank_page():
-                # 最后一选可能直接切页，来不及在选人页观察两帧空位消失。
-                # 明确进入等待匹配且本轮空位消失时，补记已点击的候选。
-                if pending:
-                    round_number, name, _ = pending
-                    if not self.appear(getattr(self, f'I_SELECT_NONE_{round_number}')):
-                        confirmed.add(round_number)
-                        self.draft_selected.append(name)
-                        self._draft_selection_pending = None
-                        self._save_draft_checkpoint('rank')
-                        logger.info(f'DraftDuel pick {round_number} confirmed on rank page: {name}')
-                logger.info('DraftDuel entered post_draft_rank')
-                return True
-            if time.monotonic() >= deadline:
-                logger.warning('DraftDuel selection made no progress for 600s')
-                return False
-            if not self._is_draft_selection_page():
-                self._draft_candidate_round = None
-                self._log_selection_wait('未识别到选人阶段标志或备用选择按钮')
-                time.sleep(0.3)
-                continue
-            raw_number = self.O_SELECT_NUMBER.ocr(self.device.image)
-            number = self._parse_select_number(raw_number)
-            if pending:
-                round_number, name, button = pending
-                empty = getattr(self, f'I_SELECT_NONE_{round_number}')
-                if not self.appear(empty):
-                    absent_frames += 1
-                    if absent_frames >= 2:
-                        confirmed.add(round_number)
-                        self.draft_selected.append(name)
-                        logger.info(f'DraftDuel pick {round_number} confirmed: {name}')
-                        pending = None
-                        self._draft_selection_pending = None
-                        self._save_draft_checkpoint('select')
-                        deadline = time.monotonic() + 600
-                else:
-                    absent_frames = 0
-                    if number == round_number and time.monotonic() - last_click >= 2:
-                        if self.appear_then_click(button, interval=1):
-                            last_click = time.monotonic()
-                time.sleep(0.3)
-                continue
-            if number is None or number in confirmed:
-                self._draft_candidate_round = None
-                self._log_selection_wait(f'轮次文字={raw_number!r}，解析结果={number}，已选轮次={sorted(confirmed)}')
-                time.sleep(0.3)
-                continue
-            if number != len(self.draft_selected) + 1:
-                self._draft_candidate_round = None
-                self._log_selection_wait(f'识别到第{number}名，记录中已选{len(self.draft_selected)}名，等待轮次一致')
-                # 不跳轮记录，确保五个名字与头像位置始终一一对应。
-                time.sleep(0.3)
-                continue
-            # 必须先看到本轮空位，避免队友等待期间误点旧候选。
-            if not self.appear(getattr(self, f'I_SELECT_NONE_{number}')):
-                self._draft_candidate_round = None
-                self._log_selection_wait(f'第{number}名空位 select_none_{number} 未识别')
-                time.sleep(0.3)
-                continue
-            if not self._capture_selection_details(number):
-                time.sleep(0.3)
-                continue
-            raw_names = [getattr(self, f'O_SHIKIGAMI_NAME_{i}').ocr(self.device.image) for i in (1, 2, 3)]
-            names, ready = self._normalize_selection_candidates(number, raw_names)
-            if not ready or not any(names):
-                self._log_selection_wait(f'候选 OCR={raw_names!r}，归一化={names!r}，'
-                                         f'连续未知次数={self._draft_candidate_unknown_counts}')
-                time.sleep(0.3)
-                continue
-            if not all(names):
-                logger.info(f'DraftDuel exclude twice-unrecognized candidates: '
-                            f'OCR={raw_names!r}, normalized={names!r}')
-            try:
-                if cooperating:
-                    pick = self._captain_selection(number, names)
-                    if pick is None:
-                        self._log_selection_wait('等待双方本轮候选及队长选卡指令')
-                        time.sleep(0.3)
-                        continue
-                else:
-                    from tasks.DraftDuel.strategy.runtime_policy import choose_pick as runtime_pick
-                    pick = runtime_pick(self, [name for name in names if name], team=self.draft_selected)
-            except ValueError as exc:
-                logger.warning(f'DraftDuel candidates cannot be selected: {exc}')
-                time.sleep(0.3)
-                continue
-            button = getattr(self, f'I_SELECT_{names.index(pick.name) + 1}')
-            logger.info(f'DraftDuel pick {number}: {names} -> {pick.name}, score={pick.score}')
-            logger.info(f'DraftDuel pick reasons: {"; ".join(pick.reasons)}')
-            if self.appear_then_click(button, interval=1):
-                self._draft_selection_wait_reason = None
-                pending = (number, pick.name, button)
-                self._draft_selection_pending = (number, pick.name, names.index(pick.name) + 1)
-                # 记下这一轮的三选一，供真实对局训练使用（重试会覆盖同一轮，不会重复）
-                if not hasattr(self, '_draft_transcript'):
-                    self._draft_transcript = {}
-                self._draft_transcript[number] = {
-                    'round': number,
-                    'offers': list(names),
-                    'raw_offers': list(raw_names),
-                    'pick': pick.name,
-                    'pick_slot': names.index(pick.name) + 1,
-                    'team': list(self.draft_selected),
-                }
-                self._save_draft_checkpoint('select')
-                absent_frames = 0
-                last_click = time.monotonic()
-            time.sleep(0.3)
+    @staticmethod
+    def _parse_seconds(text: str) -> int:
+        # 倒计时最多 30 秒
+        match = re.search(r'(\d{1,2})\s*[sS]', text or '')
+        if match:
+            return min(30, int(match.group(1)))
+        digits = re.sub(r'\D', '', text or '')
+        if not digits:
+            return 0
+        return min(30, int(digits[:2]))

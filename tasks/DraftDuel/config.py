@@ -5,7 +5,7 @@ from enum import Enum
 from pydantic import Field, field_validator, model_validator
 
 from module.cooperation import instance_name
-from tasks.Component.config_base import ConfigBase
+from tasks.Component.config_base import ConfigBase, Time
 from tasks.Component.config_scheduler import Scheduler
 from tasks.Component.GeneralInvite.config_invite import InviteConfig
 
@@ -14,6 +14,11 @@ class DraftMatchMode(str, Enum):
     SOLO = '单人'
     MEMBER = '队员'
     CAPTAIN = '队长'
+
+
+class UserStatus(str, Enum):
+    LEADER = 'leader'
+    MEMBER = 'member'
 
 
 class DraftDuelConfig(ConfigBase):
@@ -26,9 +31,30 @@ class DraftDuelConfig(ConfigBase):
         description='draft_duel_match_wait_seconds_help',
     )
     round_count: int = Field(
-        title='完成大轮数', default=1, ge=1,
+        title='完成大轮数', default=1, ge=-1,
         description='draft_duel_round_count_help',
     )
+    use_teammate_recommendation: bool = Field(
+        title='选择队友推荐式神', default=False,
+        description='draft_duel_use_teammate_recommendation_help',
+    )
+    use_trained_model: bool = Field(
+        title='使用训练模型', default=False,
+        description='使用协同训练模型，失败时回退到规则策略。',
+    )
+    save_real_match: bool = Field(
+        title='保存真实对局记录', default=False,
+        description='每局结束后将对局记录保存到本地 log/DraftDuel/real_matches。',
+    )
+    limit_time: Time = Field(default=Time(minute=30), description='limit_time_help')
+    stop_when_full: bool = Field(
+        title='刷满即停', default=True,
+        description='每周 30 万金币档用完后结束任务。',
+    )
+
+    @property
+    def user_status(self) -> UserStatus:
+        return UserStatus.MEMBER if self.match_mode == DraftMatchMode.MEMBER else UserStatus.LEADER
 
     @model_validator(mode='before')
     @classmethod

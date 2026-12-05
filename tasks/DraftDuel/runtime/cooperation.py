@@ -1,233 +1,228 @@
-"""协同对弈：cooperation。"""
+"""同机双方名单交换及本端自动上阵检查。"""
 
+import json
 import time
-import uuid
-import math
+from hashlib import sha256
+from pathlib import Path
+
 from module.logger import logger
-from tasks.DraftDuel.config import DraftMatchMode
+from tasks.DraftDuel.config import DraftMatchMode, UserStatus
+from tasks.DraftDuel.runtime.game_record import GameRecordReader, save_run
+from tasks.DraftDuel.runtime.match_record import RealMatchRecorder
 from tasks.DraftDuel.strategy import normalize_name
-from tasks.DraftDuel.strategy import battle_stats
+
+
+DUEL_SHARE_DIR = Path(__file__).resolve().parents[3] / 'data' / 'DraftDuel' / 'duel_share'
 
 
 class DraftDuelCooperationMixin:
-    def _draft_room_peer(self):
-        config = getattr(self, 'config', None)
-        settings = getattr(config, 'draft_duel', None)
-        runtime = getattr(config, 'cooperation_runtime', None)
-        if (runtime is None or settings is None
-                or settings.draft_duel_config.match_mode == DraftMatchMode.SOLO):
-            return runtime, ''
-        peer = settings.invite_config.cooperation_script
-        return runtime, peer if peer == runtime.peers.get('DraftDuel') else ''
+    @property
+    def _duel_peer(self) -> str:
+        settings = self.config.draft_duel
+        if settings.draft_duel_config.match_mode == DraftMatchMode.SOLO:
+            return ''
+        return settings.invite_config.cooperation_script
 
-    def screenshot(self):
-        runtime, peer = self._draft_room_peer()
-        token = runtime.pending_room_check('DraftDuel', peer) if peer else None
-        result = super().screenshot()
-        if token:
-            runtime.answer_room_check('DraftDuel', peer, token, self.is_in_room(False))
-        return result
+    @property
+    def _duel_share_dir(self) -> Path:
+        # 双方互填实例名时使用同一目录，其他任务实例各自保存自己的阵容。
+        peer = self._duel_peer
+        owner = self.config.config_name
+        names = sorted((owner, peer)) if peer else [owner]
+        return DUEL_SHARE_DIR / sha256(json.dumps(names).encode()).hexdigest()
 
-    def _cooperation_rooms_ready(self):
-        runtime, peer = self._draft_room_peer()
-        if not peer:
-            return True
-        token = getattr(self, '_cooperation_room_token', None)
-        if token:
-            ready = runtime.room_check_result('DraftDuel', peer, token)
-            if ready is None:
-                return False
-            if ready:
-                self._cooperation_room_token = None
-                return True
-        # 空位消失后，队长仍需等配对实例用新截图确认入房。
-        self._cooperation_room_token = runtime.request_room_check('DraftDuel', peer)
-        return False
-
-    def _publish_draft_abort(self, reason):
-        settings = getattr(getattr(self, 'config', None), 'draft_duel', None)
-        runtime = getattr(getattr(self, 'config', None), 'cooperation_runtime', None)
-        session = getattr(self, '_draft_session', '')
-        if not settings or not runtime or not session:
-            return
-        peer = settings.invite_config.cooperation_script.strip()
-        if not peer or settings.draft_duel_config.match_mode == DraftMatchMode.SOLO:
-            return
+    def _reset_match_state(self):
+        self._run_started_at = time.time()
+        self._match_record = None
         try:
-            runtime.publish_battle_state('DraftDuel', peer, session, {
-                'small_game': getattr(self, 'draft_small_game', 0),
-                'picks': list(getattr(self, 'draft_selected', ())),
-                'rounds': list(getattr(self, 'draft_deployment_rounds', ())),
-                'abort_reason': reason,
-            })
-        except Exception as exc:
-            logger.warning(f'DraftDuel cannot publish round abort: {exc}')
+            con = self.config.draft_duel.draft_duel_config
+            if getattr(con, 'save_real_match', False):
+                self._match_record = RealMatchRecorder(self._configured_role())
+        except Exception as e:
+            logger.warning(f'DraftDuel: real match recorder init failed: {e}')
+        self._run_wins = 0
+        self._run_losses = 0
+        self._result_counted = False
+        self._battle_fielded = False
+        self._battle_count = 0
+        self._first_lineup_done = False
+        self._battle_mate_names = None
+        self._reward_seen = False
+        self._match_ended = False
+        self._auto_wait_timer = None
+        self._auto_wait_reason = None
+        self._first_battle_waited = False
 
-    def _sync_draft_state(self, require_small_game=False, require_auto=False, allow_partial=False) -> bool:
-        """复用通用协同数据库，交换同一局备选和每轮已确认上阵信息。"""
-        peer = self.config.draft_duel.invite_config.cooperation_script.strip()
-        if not peer or self.config.draft_duel.draft_duel_config.match_mode == DraftMatchMode.SOLO:
-            # 显式留空即关闭名单协同，忽略自动接入或上次运行残留的 peer。
-            self.draft_peer_picks = ()
-            self.draft_peer_rounds = ()
-            self._draft_sync_wait_reason = None
+    def _configured_role(self) -> str:
+        con = self.config.draft_duel.draft_duel_config
+        return 'member' if con.user_status == UserStatus.MEMBER else 'captain'
+
+    def _save_game_record(self) -> bool:
+        """Prefer the game's own pvp2v2_record, matched by run time."""
+        con = self.config.draft_duel.draft_duel_config
+        if not getattr(con, 'save_real_match', False):
+            return False
+        try:
+            reader = GameRecordReader(self.device)
+            found = reader.latest_run(getattr(self, '_run_started_at', time.time() - 600))
+            if not found:
+                logger.warning('DraftDuel: no matching game pvp2v2_record found')
+                return False
+            draft = getattr(getattr(self, '_match_record', None), 'data', {}).get('draft')
+            save_run(found, self._configured_role(), self._run_started_at, draft=draft)
             return True
-        runtime = getattr(self.config, 'cooperation_runtime', None)
-        if runtime is None:
-            self._log_sync_wait(f'已配置协同脚本 {peer}，等待协同运行时就绪')
+        except Exception as exc:
+            logger.warning(f'DraftDuel: game record match failed: {exc}')
             return False
-        if not hasattr(self, '_draft_exchange_since'):
-            self._draft_exchange_since = time.time()
-        mode = self.config.draft_duel.draft_duel_config.match_mode
-        remote = runtime.peer_battle_state('DraftDuel', peer)
-        if not getattr(self, '_draft_session', ''):
-            if mode == DraftMatchMode.CAPTAIN:
-                self._draft_session = uuid.uuid4().hex
-            elif remote and remote['updated'] >= self._draft_exchange_since:
-                self._draft_session = remote['session']
-            else:
-                self._log_sync_wait(f'等待队长 {peer} 发布本大轮名单')
-                return False
-        payload = {'small_game': getattr(self, 'draft_small_game', 0),
-                   'picks': list(self.draft_selected),
-                   'rounds': list(getattr(self, 'draft_deployment_rounds', ())),
-                   'field_weights': getattr(self, '_draft_field_weights', None),
-                   'auto_ready_after': getattr(self, '_draft_auto_ready_after', None),
-                   'offer': getattr(self, '_draft_offer', None),
-                   'pick_decision': getattr(self, '_draft_pick_decision', None),
-                   'lineup_plan': getattr(self, '_draft_lineup_plan', None),
-                   'draft_rounds': list(getattr(self, '_draft_transcript', {}).values())}
-        if payload != getattr(self, '_draft_published_state', None):
-            runtime.publish_battle_state('DraftDuel', peer, self._draft_session, payload)
-            self._draft_published_state = payload
-        if not remote or remote['session'] != self._draft_session:
-            self._log_sync_wait(f'等待协同脚本 {peer} 交换同一大轮的五名式神；尚未收到本轮名单')
-            return False
-        data = remote['payload']
-        if data.get('abort_reason'):
-            self._leave_draft_team(f"协同方已结束本轮：{data['abort_reason']}", success=False)
-            return False
-        self._draft_peer_offer = data.get('offer')
-        self._draft_peer_decision = data.get('pick_decision')
-        self._draft_peer_lineup_plan = data.get('lineup_plan')
-        self._draft_peer_transcript = data.get('draft_rounds', [])
-        picks = data.get('picks', [])
-        rounds = data.get('rounds', [])
-        if ((not allow_partial and len(picks) != 5) or len(picks) > 5 or
-                len(set(picks)) != len(picks) or any(normalize_name(n) != n for n in picks)):
-            self._log_sync_wait(f'协同脚本 {peer} 的五名式神名单不完整或包含未知名称')
-            return False
-        if (len(rounds) > 3 or any(r.get('name') not in picks or
-                                 r.get('round') not in range(1, 4) or r.get('slot') not in range(1, 7)
-                                 for r in rounds) or
-                [r['round'] for r in rounds] != sorted(set(r['round'] for r in rounds))):
-            return False
-        self.draft_peer_picks = tuple(picks)
-        same_game = data.get('small_game', 0) == getattr(self, 'draft_small_game', 0)
-        self.draft_peer_rounds = tuple(rounds) if same_game else ()
-        if same_game and len(self.draft_selected) == len(picks) == 5:
-            if mode == DraftMatchMode.CAPTAIN:
-                if getattr(self, '_draft_field_weights', None) is None:
-                    table = battle_stats._tally('fielded')
-                    self._draft_field_weights = {
-                        name: battle_stats.field_bonus(name, table)
-                        for name in set((*self.draft_selected, *picks))}
-                    payload['field_weights'] = self._draft_field_weights
-                    runtime.publish_battle_state('DraftDuel', peer, self._draft_session, payload)
-                    self._draft_published_state = payload
-                    self._save_draft_checkpoint()
-            else:
-                weights = data.get('field_weights')
-                expected = set((*self.draft_selected, *picks))
-                if not isinstance(weights, dict) or set(weights) != expected or any(
-                        type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 8
-                        for v in weights.values()):
-                    self._log_sync_wait('等待队长发布本大轮的固定实战评分')
-                    return False
-                else:
-                    self._draft_field_weights = dict(weights)
-                    self._save_draft_checkpoint()
-        if require_auto:
-            finished = getattr(self, 'draft_finished_small_games', 0)
-            if (finished < 1 or getattr(self, '_draft_auto_ready_after', None) != finished
-                    or type(data.get('auto_ready_after')) is not int
-                    or data['auto_ready_after'] != finished):
-                self._log_sync_wait(f'等待双方确认 auto_right（已完成{finished}小局）')
-                return False
-        if require_small_game and not same_game:
-            self._log_sync_wait(f'等待协同脚本 {peer} 进入第{getattr(self, "draft_small_game", 0)}小局')
-        else:
-            if getattr(self, '_draft_sync_wait_reason', None):
-                logger.info(f'DraftDuel cooperation roster ready: {peer}')
-            self._draft_sync_wait_reason = None
-        return same_game if require_small_game else True
 
-    def _captain_selection(self, number, names):
-        """队员上报候选；决策绑定双方已选前缀和候选，拒绝旧轮指令。"""
-        from tasks.DraftDuel.strategy import Pick
-        from tasks.DraftDuel.strategy.runtime_policy import choose_pick
-        self._draft_offer = dict(number=number, names=list(names), picks=list(self.draft_selected))
-        self._sync_draft_state(allow_partial=True)
-        captain = self.config.draft_duel.draft_duel_config.match_mode == DraftMatchMode.CAPTAIN
-        if captain:
-            other = getattr(self, '_draft_peer_offer', None)
-            if (not isinstance(other, dict) or other.get('number') != number or
-                    len(other.get('picks', ())) != number - 1 or
-                    other.get('picks') != list(getattr(self, 'draft_peer_picks', ())) or
-                    not isinstance(other.get('names'), list) or len(other['names']) != 3 or
-                    any(n and normalize_name(n) != n for n in other['names'])):
-                return None
-            previous = getattr(self, '_draft_pick_decision', None)
-            if (previous and previous.get('captain_offer') == self._draft_offer and
-                    previous.get('member_offer') == other):
-                decision = previous
-            else:
-                own_pick = choose_pick(self, [n for n in names if n], team=self.draft_selected)
-                peer_pick = choose_pick(self, [n for n in other['names'] if n], team=other['picks'])
-                a, b = own_pick.name, peer_pick.name
-                score = own_pick.score + peer_pick.score
-                decision = dict(captain_offer=self._draft_offer, member_offer=other,
-                                captain_pick=a, member_pick=b, score=score)
-                self._draft_pick_decision = decision
-                self._save_draft_checkpoint('select')
-            self._sync_draft_state(allow_partial=True)
-            name = decision['captain_pick']
-        else:
-            decision = getattr(self, '_draft_peer_decision', None)
-            if not isinstance(decision, dict) or decision.get('member_offer') != self._draft_offer:
-                return None
-            name = decision.get('member_pick')
-        if name not in names:
+    def _duel_share_reset(self):
+        directory = self._duel_share_dir
+        for role in ('captain', 'member'):
+            for prefix in ('draft_share', 'draft_progress', 'auto_ready'):
+                path = directory / f'{prefix}_{role}.json'
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                except Exception as e:
+                    logger.warning(f'DraftDuel: share reset failed: {e}')
+
+    def _draft_share_write(self, names, offers=(), round_number=None, own_details=None, offer_details=None):
+        """选卡阶段单独交换进度，不把未选满的名单标为可上场。"""
+        if not self._duel_peer:
+            return
+        role = self._configured_role()
+        try:
+            path = self._duel_share_dir / f'draft_progress_{role}.json'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {'names': list(names), 'offers': list(offers),
+                       'round': round_number, 'started': self._draft_started_at,
+                       'ts': time.time()}
+            if own_details:
+                payload['own_details'] = list(own_details)
+            if offer_details:
+                payload['offer_details'] = list(offer_details)
+            temporary = path.with_suffix('.tmp')
+            temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+            temporary.replace(path)
+        except Exception as e:
+            logger.warning(f'DraftDuel: draft progress write failed: {e}')
+
+    def _draft_share_read_mate(self):
+        return self._draft_share_read_snapshot().get('names', [])
+
+    def _draft_share_read_snapshot(self):
+        """只读本次进入选卡后更新的队友进度；缺失或过期时按单方评分。"""
+        if not self._duel_peer:
+            return {}
+        role = 'member' if self._configured_role() == 'captain' else 'captain'
+        try:
+            path = self._duel_share_dir / f'draft_progress_{role}.json'
+            payload = json.loads(path.read_text(encoding='utf-8'))
+            timestamp = float(payload['ts'])
+            # 不以对方写入时间必须晚于本端入场为条件：双方入场存在时差。
+            started = float(payload.get('started', timestamp))
+            if abs(started - self._draft_started_at) > 15 or timestamp > time.time():
+                return {}
+            if time.time() - timestamp > 180:
+                return {}
+            if not isinstance(payload['names'], list) or not isinstance(payload.get('offers', []), list):
+                return {}
+            names = [normalize_name(raw) for raw in payload['names']]
+            offers = [normalize_name(raw) for raw in payload.get('offers', [])]
+            return {'names': list(dict.fromkeys(name for name in names if name))[:5],
+                    'offers': offers if len(offers) == 3 and all(offers) and len(set(offers)) == 3 else [],
+                    'own_details': payload.get('own_details') or [],
+                    'offer_details': payload.get('offer_details') or [],
+                    'round': payload.get('round')}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return {}
+
+    def _duel_share_write(self, names, details=None):
+        if not names:
+            return
+        role = self._configured_role()
+        if details is None:
+            details = getattr(self, '_team_details', None)
+        try:
+            path = self._duel_share_dir / f'draft_share_{role}.json'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {'role': role, 'names': list(names),
+                       'ts': time.time(), 'state': 'ready'}
+            if details:
+                payload['details'] = list(details)
+            temporary = path.with_suffix('.tmp')
+            temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+            temporary.replace(path)
+            logger.info(f'DraftDuel: share written ({role}): {list(names)}')
+        except Exception as e:
+            logger.warning(f'DraftDuel: share write failed: {e}')
+
+    def _duel_share_read_details(self, role: str, max_age: float = 600):
+        try:
+            data = json.loads((self._duel_share_dir / f'draft_share_{role}.json')
+                              .read_text(encoding='utf-8'))
+        except Exception:
+            return []
+        if data.get('state') != 'ready' or time.time() - float(data.get('ts') or 0) > max_age:
+            return []
+        return data.get('details') or []
+
+    def _duel_share_read(self, role: str, max_age: float = 600):
+        try:
+            data = json.loads((self._duel_share_dir / f'draft_share_{role}.json')
+                              .read_text(encoding='utf-8'))
+        except Exception:
             return None
-        return Pick(name, decision['score'], ('队长使用固定策略分别选择双方候选',), ())
+        if data.get('state') != 'ready':
+            return None
+        names = [normalize_name(raw) for raw in data.get('names', [])]
+        names = [name for name in names if name]
+        if len(names) < 3 or time.time() - float(data.get('ts') or 0) > max_age:
+            return None
+        return names
 
-    def _prepare_captain_lineup(self):
-        """首次匹配由队长下发双方三人名单；队员不调用阵容优化器。"""
-        from tasks.DraftDuel.strategy.runtime_policy import plan_duel_lineup
-        captain = self.config.draft_duel.draft_duel_config.match_mode == DraftMatchMode.CAPTAIN
-        if captain:
-            plan = getattr(self, '_draft_lineup_plan', None)
-            if not plan:
-                own, peer = plan_duel_lineup(self, self.draft_selected, self.draft_peer_picks,
-                                             field_weights=self._draft_field_weights)
-                plan = self._draft_lineup_plan = dict(captain=list(own), member=list(peer))
-            self.draft_planned_lineup = tuple(plan['captain'])
-            self._sync_draft_state()
-        else:
-            plan = getattr(self, '_draft_peer_lineup_plan', None)
-            if not isinstance(plan, dict):
-                return False
-            own, peer = plan.get('member', []), plan.get('captain', [])
-            if (len(own) != 3 or len(peer) != 3 or len(set(own)) != 3 or len(set(peer)) != 3 or
-                    not set(own).issubset(self.draft_selected) or
-                    not set(peer).issubset(self.draft_peer_picks)):
-                return False
-            self._draft_lineup_plan = plan
-            self.draft_planned_lineup = tuple(own)
-        self._save_draft_checkpoint('rank')
-        return True
+    def _duel_share_read_own(self):
+        return self._duel_share_read(self._configured_role())
 
-    def _log_sync_wait(self, reason):
-        if getattr(self, '_draft_sync_wait_reason', None) != reason:
-            logger.info(f'DraftDuel cooperation waiting: {reason}')
-            self._draft_sync_wait_reason = reason
+    def _duel_share_read_mate(self, timeout: float = 6.0):
+        if not self._duel_peer:
+            return None
+        role = 'member' if self._configured_role() == 'captain' else 'captain'
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            names = self._duel_share_read(role, max_age=300)
+            if names:
+                logger.info(f'DraftDuel: mate share read ({role}): {names}')
+                return names
+            time.sleep(0.5)
+        return None
+
+    def _use_auto_form(self) -> bool:
+        """只有完整完成一次 3/3 手动上阵后才允许后续自动上阵（避免首局对面秒退未上完卡导致次局自动上错）。"""
+        return self.AUTO_FORM_AFTER_FIRST and bool(getattr(self, '_first_lineup_done', False))
+
+    def _is_new_round_lobby(self) -> bool:
+        """固定大厅标题加未开启标志，区别于保留五张头像的小局待匹配页。"""
+        return self.appear(self.I_LOBBY_TITLE) and (
+            self.appear(self.I_NEW_MATCH) or self.appear(self.I_WAIT_FIGHT_LOBBY)
+        )
+
+    def _ensure_lobby_auto_form(self) -> bool:
+        """后续小局只确认本端 auto_right，不依赖队友 OAS 就绪文件。"""
+        if not self._use_auto_form():
+            return True
+        if self._is_new_round_lobby():
+            return False
+        if not any(self.appear(rule) for rule in (
+                self.I_START, self.I_DRAFT_DUEL_COMPLETED_HALL, self.I_MEMBERS_AWAIT)):
+            return False
+        ready = bool(self.appear(self.I_AUTO_RIGHT))
+        if not ready and self.appear(self.I_AUTO_DOWN):
+            logger.info('DraftDuel: enable lobby automatic deployment; wait for auto_right')
+            self.appear_then_click(self.I_AUTO_DOWN, interval=1)
+        reason = None if ready else '等待本端出现 auto_right'
+        if reason != self._auto_wait_reason:
+            logger.info(f'DraftDuel: {reason or "本端自动上阵已确认，允许匹配"}')
+            self._auto_wait_reason = reason
+        return ready

@@ -1754,7 +1754,12 @@
     "draft_duel_config": {
       "match_mode": "单人",
       "match_wait_seconds": 60,
-      "round_count": 1
+      "round_count": 1,
+      "use_teammate_recommendation": false,
+      "use_trained_model": false,
+      "save_real_match": false,
+      "limit_time": "00:30:00",
+      "stop_when_full": true
     },
     "invite_config": {
       "friend_list": "",
