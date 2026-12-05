@@ -633,12 +633,12 @@ mode_3策略是刷到五个契灵后开始结契，选择高级、中级盘来�
 	<message><source>White Daruma Five</source><translation>五星奉为达摩</translation></message>
 	<message><source>White Daruma Four</source><translation>四星奉为达摩</translation></message>
 	<message><source>Bondlings</source><translation>契忆商店</translation></message>
-	<message><source>random_soul_help</source><translation>可选[0~100]</translation></message>
+	<message><source>random_soul_help</source><translation>可选 0～100，填 0 跳过。按填写的数量计算批数，每批选择最大数量。</translation></message>
 	<message><source>Bondling Stone</source><translation>鸣契石</translation></message>
-	<message><source>bondling_stone_help</source><translation>可选[0~10]</translation></message>
-	<message><source>high_bondling_discs_help</source><translation>可选[0~50]</translation></message>
+	<message><source>bondling_stone_help</source><translation>可选 0～10，填 0 跳过。按填写的数量计算批数，每批选择最大数量。</translation></message>
+	<message><source>high_bondling_discs_help</source><translation>可选 0～50，填 0 跳过。按填写的数量计算批数，每批选择最大数量。</translation></message>
 	<message><source>High Bondling Discs</source><translation>万象式盘</translation></message>
-	<message><source>medium_bondling_discs_help</source><translation>可选[0~20]</translation></message>
+	<message><source>medium_bondling_discs_help</source><translation>可选 0～20，填 0 跳过。按填写的数量计算批数，每批选择最大数量。</translation></message>
 	<message><source>GuildStore</source><translation>{寮]功勋商店</translation></message>
 	<message><source>Skin Ticket</source><translation>皮肤券</translation></message>
 	<message><source>skin_ticket_help</source><translation>可选[0~5]</translation></message>

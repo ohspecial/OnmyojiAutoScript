@@ -337,6 +337,8 @@ class RichManAssets:
 	# Click Rule Assets
 	# 进入神龛 
 	C_C_SHRINE = RuleClick(roi_front=(1181,320,88,109), roi_back=(1181,320,88,109), name="c_shrine")
+	# 点击庭院浮窗外的空地
+	C_S_CLOSE_COURTYARD_MENU = RuleClick(roi_front=(931,465,28,22), roi_back=(931,465,28,22), name="s_close_courtyard_menu")
 
 
 	# Image Rule Assets
@@ -372,6 +374,8 @@ class RichManAssets:
 	I_CENTER1 = RuleImage(roi_front=(1101,621,48,51), roi_back=(1072,596,100,100), threshold=0.8, method="Template matching", file="./tasks/RichMan/shrine/shrine_center1.png")
 	# description 
 	I_CENTER2 = RuleImage(roi_front=(76,590,79,75), roi_back=(65,575,100,100), threshold=0.8, method="Template matching", file="./tasks/RichMan/shrine/shrine_center2.png")
+	# 庭院浮窗的庭院换肤选项
+	I_S_COURTYARD_MENU = RuleImage(roi_front=(619,242,62,57), roi_back=(597,219,104,104), threshold=0.9, method="Template matching", file="./tasks/RichMan/shrine/shrine_s_courtyard_menu.png")
 
 
 	# Ocr Rule Assets

@@ -44,7 +44,7 @@ class Bondlings(Buy, MallNavbar):
         :param buy_button: 对应的兑换按钮
         :param remain_number: 对应的检查剩余数量的ocr
         :param check_money: 对应的检查剩余金钱的第一个
-        :param buy_number: 购买多少
+        :param buy_number: 用于计算购买批数的配置数量
         :param buy_max: 这一个种类一次性最多购买多少
         :param buy_money: 每一个购买的钱数
         :return:
@@ -88,21 +88,10 @@ class Bondlings(Buy, MallNavbar):
                 logger.warning('Money is not enough 2')
                 return
             buy_number = cu // buy_money
-        # 购买
-        logger.info(f'Buy number is {buy_number}')
-        if buy_number >= buy_max:
-            buy_cycles_number = buy_number // buy_max
-            buy_res_number = buy_number % buy_max
-        else:
-            buy_cycles_number = None
-            buy_res_number = buy_number
-
-        if buy_cycles_number:
-            for i in range(buy_cycles_number):
-                self.buy_more(buy_button)
-                time.sleep(0.5)
-        if buy_res_number:
-            self.buy_more(buy_button, buy_res_number)
+        batches = (buy_number + buy_max - 1) // buy_max
+        logger.info(f'Buy up to {batches} batches at maximum quantity')
+        for _ in range(batches):
+            self.buy_more(buy_button)
             time.sleep(0.5)
 
 

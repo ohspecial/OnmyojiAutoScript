@@ -6,6 +6,7 @@ import time
 from module.logger import logger
 from module.base.timer import Timer
 
+from tasks.GameUi.action import conditional_action
 from tasks.GameUi.page import page_main, page_summon
 from tasks.GameUi.game_ui import GameUi
 from tasks.RichMan.assets import RichManAssets
@@ -19,6 +20,9 @@ class Shrine(GameUi, RichManAssets):
         if not con.enable:
             logger.info('Shrine is disabled')
             return
+        self.navigator.add_unknown_closer(conditional_action(
+            self.I_S_COURTYARD_MENU, self.C_S_CLOSE_COURTYARD_MENU,
+        ))
         self.goto_page(page_summon)
 
         while 1:

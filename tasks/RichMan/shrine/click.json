@@ -4,5 +4,11 @@
     "roiFront": "1181,320,88,109",
     "roiBack": "1181,320,88,109",
     "description": "进入神龛"
+  },
+  {
+    "itemName": "s_close_courtyard_menu",
+    "roiFront": "931,465,28,22",
+    "roiBack": "931,465,28,22",
+    "description": "点击庭院浮窗外的空地"
   }
 ]

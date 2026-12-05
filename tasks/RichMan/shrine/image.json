@@ -142,5 +142,14 @@
     "method": "Template matching",
     "threshold": 0.8,
     "description": "description"
+  },
+  {
+    "itemName": "s_courtyard_menu",
+    "imageName": "shrine_s_courtyard_menu.png",
+    "roiFront": "619,242,62,57",
+    "roiBack": "597,219,104,104",
+    "method": "Template matching",
+    "threshold": 0.9,
+    "description": "庭院浮窗的庭院换肤选项"
   }
 ]
