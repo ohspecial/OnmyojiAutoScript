@@ -56,11 +56,11 @@
   {
     "itemName": "mall_bondlings_on",
     "imageName": "navbar_mall_bondlings_on.png",
-    "roiFront": "99,417,1021,37",
-    "roiBack": "99,417,1021,37",
+    "roiFront": "1194,421,69,74",
+    "roiBack": "1186,413,85,90",
     "method": "Template matching",
     "threshold": 0.8,
-    "description": "已选中契灵商店"
+    "description": "已选中的契忆商店侧栏标签"
   },
   {
     "itemName": "mall_bondlings_check",
