@@ -7,9 +7,9 @@
   },
   {
     "itemName": "st_god_prsent",
-    "roiFront": "717,165,100,48",
-    "roiBack": "926,165,100,54",
-    "description": "出现神赐"
+    "roiFront": "960,165,66,54",
+    "roiBack": "960,165,66,54",
+    "description": "点击神赐弹窗右侧遮罩关闭"
   },
   {
     "itemName": "st_soul_offering_reward",
