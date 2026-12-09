@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from module.logger import logger
 from module.config.multi_select import normalize_multi_select
 from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
-from tasks.Component.config_base import ConfigBase, Time
+from tasks.Component.config_base import ConfigBase, Time, dynamic_hide
 from tasks.Component.config_scheduler import Scheduler
 from tasks.Component.config_settings_layout import SettingsLayoutConfig, settings_section
 
@@ -99,7 +99,7 @@ BATTLE_TYPES = ('rich_man', *CLIMB_TYPES, 'pass_hard', 'boss', 'fakegod', 'gridw
 class GeneralConfig(ConfigBase):
     enable_gridwalk: bool = Field(default=True, title='启用牌中幻境（走格子）')
     enable_climb: bool = Field(default=True, title='启用爬塔')
-    enable_boss: bool = Field(default=False, title='启用首领挑战')
+    enable_boss: bool = Field(default=False, title='启用首领副本')
     enable_exploration: bool = Field(default=False, title='启用活动探索')
     enable_rich_man: bool = Field(default=False, title='启用大富翁')
     enable_fake_god: bool = Field(default=False, title='启用伪神降临', description='预留玩法，等待复刻后适配入口。')
@@ -124,7 +124,7 @@ class GeneralConfig(ConfigBase):
     gridwalk_limit: int = Field(
         default=0,
         title='牌中幻境战斗次数',
-        description='完成一场战斗计一次。填 0 时，识别到本期牌中幻境后仍可沿用已启用的旧门票场数。',
+        description='完成一场战斗计一次。设置大于 0 的数值可指定本期牌中幻境的战斗上限。',
         ge=0,
     )
     limit_time: Time = Field(
@@ -156,6 +156,14 @@ class GeneralConfig(ConfigBase):
         default='60,120',
         title='爬塔休息间隔',
         description='以分钟为单位填写“最小分钟,最大分钟”。',
+    )
+
+    hide_fields = dynamic_hide(
+        'enable_exploration', 'enable_exp_main', 'enable_exp_encounter', 'enable_exp_branch',
+        'enable_rich_man', 'throw_limit',
+        'enable_fake_god', 'fakegod_limit',
+        'enable_climb_easy', 'enable_climb_hard', 'pass_limit',
+        'enable_climb_ap100', 'ap100_limit',
     )
 
     @model_validator(mode='before')
@@ -335,6 +343,12 @@ class GeneralConfig(ConfigBase):
 
 
 SOUL_ACTIONS = ('exp_encounter', *BATTLE_TYPES)
+VISIBLE_ACTIVITY_MODES = {
+    'gridwalk': '牌中幻境（走格子）',
+    'ap': '体力爬塔',
+    'boss': '首领副本',
+}
+HIDDEN_ACTIVITY_ACTIONS = tuple(action for action in SOUL_ACTIONS if action not in VISIBLE_ACTIVITY_MODES)
 ACTIVITY_SOUL_PRESET_HELP = '用英文逗号分隔预设组和队伍。填“1,2”按编号选择，也可填“预设组名,队伍名”按名称识别。'
 
 
@@ -364,9 +378,9 @@ class SwitchSoulConfig(BaseModel):
         default='-1,-1', title='旧门票困难御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
     )
 
-    enable_switch_boss: bool = Field(default=False, title='首领挑战切换御魂')
+    enable_switch_boss: bool = Field(default=False, title='首领副本切换御魂')
     boss_group_team: str = Field(
-        default='-1,-1', title='首领挑战御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
+        default='-1,-1', title='首领副本御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
     )
 
     enable_switch_ap100: bool = Field(default=False, title='百体爬塔切换御魂')
@@ -383,6 +397,11 @@ class SwitchSoulConfig(BaseModel):
     gridwalk_group_team: str = Field(
         default='-1,-1', title='牌中幻境御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
     )
+
+    hide_fields = dynamic_hide(*(
+        field for action in HIDDEN_ACTIVITY_ACTIONS
+        for field in (f'enable_switch_{action}', f'{action}_group_team')
+    ))
 
     @model_validator(mode='before')
     @classmethod
@@ -404,14 +423,10 @@ class ActivityShikigami(ConfigBase):
             {'id': key, 'label': label, 'groups': [{'name': 'switch_soul_config',
                 'fields': [f'enable_switch_{key}', f'{key}_group_team'],
                 'labels': {f'enable_switch_{key}': '启用切换御魂', f'{key}_group_team': '御魂预设'}}]}
-            for key, label in (('rich_man', '大富翁'), ('exp_encounter', '探索遭遇战'), ('ap', '体力爬塔'),
-                               ('pass', '旧门票简单'), ('pass_hard', '旧门票困难'), ('ap100', '百体爬塔'), ('boss', '首领挑战'),
-                               ('fakegod', '伪神降临'), ('gridwalk', '牌中幻境（走格子）'))]),
+            for key, label in VISIBLE_ACTIVITY_MODES.items()]),
         settings_section('battle_config', '战斗配置', variants=[
             {'id': key, 'label': label, 'groups': [{'name': f'{key}_battle_conf'}]}
-            for key, label in (('rich_man', '大富翁'), ('exp_encounter', '探索遭遇战'), ('ap', '体力爬塔'),
-                               ('pass', '旧门票简单'), ('pass_hard', '旧门票困难'), ('ap100', '百体爬塔'), ('boss', '首领挑战'),
-                               ('fakegod', '伪神降临'), ('gridwalk', '牌中幻境（走格子）'))]),
+            for key, label in VISIBLE_ACTIVITY_MODES.items()]),
     ]
 
     # OASX 按字段顺序排版：任务调度、通用设置、切换御魂、各模式战斗配置。
@@ -428,6 +443,8 @@ class ActivityShikigami(ConfigBase):
     fakegod_battle_conf: GeneralBattleConfig = Field(default_factory=GeneralBattleConfig)
     gridwalk_battle_conf: GeneralBattleConfig = Field(default_factory=GeneralBattleConfig)
     exp_encounter_battle_conf: GeneralBattleConfig = Field(default_factory=GeneralBattleConfig)
+
+    hide_fields = dynamic_hide(*(f'{action}_battle_conf' for action in HIDDEN_ACTIVITY_ACTIONS))
 
     @model_validator(mode='before')
     @classmethod
