@@ -38,8 +38,6 @@ class ScriptTask(ExplorationAct, RichManAct, NormalClimbAct, FakeGodAct, GridWal
     def _route_pass_to_gridwalk(self):
         """识别本期门票入口，再把旧门票设置用于牌中幻境。"""
         general = self.conf.general_config
-        if not general.enable_climb:
-            return
         pass_limit = sum(
             general.pass_limit_for(mode.removeprefix('pass_'))
             for mode in general.climb_sequence_v if mode in ('pass_easy', 'pass_hard')

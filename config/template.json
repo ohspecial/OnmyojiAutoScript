@@ -935,12 +935,11 @@
     },
     "general_config": {
       "enable_gridwalk": true,
-      "enable_climb": true,
+      "enable_climb_ap": true,
       "enable_boss": false,
       "enable_exploration": false,
       "enable_rich_man": false,
       "enable_fake_god": false,
-      "enable_climb_ap": true,
       "enable_climb_easy": false,
       "enable_climb_hard": false,
       "enable_climb_ap100": false,

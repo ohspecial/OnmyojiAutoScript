@@ -6,7 +6,7 @@ from copy import deepcopy
 import re
 from typing import ClassVar
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
 
 from module.logger import logger
 from module.config.multi_select import normalize_multi_select
@@ -64,14 +64,6 @@ class ExplorationTask(str, Enum):
 
 
 ACTIVITY_EXECUTION_ORDER = ('探索', '大富翁', '伪神', '走格子', '爬塔', '首领')
-ACTIVITY_NAME_TO_FIELD = {
-    '大富翁': 'rich_man',
-    '伪神': 'fakegod',
-    '走格子': 'gridwalk',
-    '爬塔': 'climb',
-    '探索': 'exploration',
-    '首领': 'boss',
-}
 ACTIVITY_NAME_ALIASES = {
     '探索': '探索',
     'exploration': '探索',
@@ -98,12 +90,11 @@ BATTLE_TYPES = ('rich_man', *CLIMB_TYPES, 'pass_hard', 'boss', 'fakegod', 'gridw
 
 class GeneralConfig(ConfigBase):
     enable_gridwalk: bool = Field(default=True, title='启用牌中幻境（走格子）')
-    enable_climb: bool = Field(default=True, title='启用爬塔')
+    enable_climb_ap: bool = Field(default=True, title='启用体力爬塔')
     enable_boss: bool = Field(default=False, title='启用首领副本')
     enable_exploration: bool = Field(default=False, title='启用活动探索')
     enable_rich_man: bool = Field(default=False, title='启用大富翁')
     enable_fake_god: bool = Field(default=False, title='启用伪神降临', description='预留玩法，等待复刻后适配入口。')
-    enable_climb_ap: bool = Field(default=True, title='体力爬塔')
     enable_climb_easy: bool = Field(default=False, title='旧门票爬塔（简单）')
     enable_climb_hard: bool = Field(default=False, title='旧门票爬塔（困难）')
     enable_climb_ap100: bool = Field(default=False, title='百体爬塔')
@@ -190,15 +181,21 @@ class GeneralConfig(ConfigBase):
             data['enable_rich_man'] = '大富翁' in names
             data['enable_fake_god'] = '伪神' in names
 
+        climb_modes = {
+            'enable_climb_ap': '体力',
+            'enable_climb_easy': '简单',
+            'enable_climb_hard': '困难',
+            'enable_climb_ap100': '百体',
+        }
         legacy_climb = data.pop('climb_task_sequence', None)
-        if legacy_climb is not None and not any(
-            k in data for k in ('enable_climb_ap', 'enable_climb_easy', 'enable_climb_hard', 'enable_climb_ap100')
-        ):
+        if legacy_climb is not None and not any(field in data for field in climb_modes):
             seq = {str(item.value if isinstance(item, ClimbTask) else item).strip() for item in normalize_multi_select(legacy_climb)}
-            data['enable_climb_ap'] = '体力' in seq
-            data['enable_climb_easy'] = '简单' in seq
-            data['enable_climb_hard'] = '困难' in seq
-            data['enable_climb_ap100'] = '百体' in seq
+            data.update({field: mode in seq for field, mode in climb_modes.items()})
+
+        legacy_climb_enabled = data.pop('enable_climb', None)
+        if legacy_climb_enabled is not None and not TypeAdapter(bool).validate_python(legacy_climb_enabled):
+            # 迁移时保留旧总开关关闭的效果，之后由各模式的开关独立控制。
+            data.update(dict.fromkeys(climb_modes, False))
 
         legacy_exp = data.pop('exploration_task_sequence', None)
         if legacy_exp is not None and not any(
@@ -222,17 +219,15 @@ class GeneralConfig(ConfigBase):
 
     @property
     def task_sequence_v(self) -> list[str]:
-        flag_map = {
+        enabled = {
             '探索': self.enable_exploration,
-            '大富翁': self.enable_rich_man,
-            '伪神': self.enable_fake_god,
-            '走格子': self.enable_gridwalk,
-            '爬塔': self.enable_climb,
-            '首领': self.enable_boss,
+            '大富翁': self.enable_rich_man and self.throw_limit > 0,
+            '伪神': self.enable_fake_god and self.fakegod_limit > 0,
+            '走格子': self.enable_gridwalk and self.gridwalk_limit > 0,
+            '爬塔': bool(self.climb_sequence_v),
+            '首领': self.enable_boss and self.boss_limit > 0,
         }
-        return [
-            name for name in ACTIVITY_EXECUTION_ORDER if flag_map.get(name, False) and self.activity_enabled(name)
-        ]
+        return [name for name in ACTIVITY_EXECUTION_ORDER if enabled[name]]
 
     @property
     def climb_sequence_v(self) -> list[str]:
@@ -279,20 +274,6 @@ class GeneralConfig(ConfigBase):
         if mode == 'hard':
             return hard_limit
         raise ValueError(f'Unsupported pass mode: {mode}')
-
-    def activity_enabled(self, activity_name: str) -> bool:
-        field = ACTIVITY_NAME_TO_FIELD[activity_name]
-        if field == 'exploration':
-            return True
-        if field == 'rich_man':
-            return self.throw_limit > 0
-        if field == 'climb':
-            return bool(self.climb_sequence_v)
-        if field == 'boss':
-            return self.boss_limit > 0
-        if field == 'gridwalk':
-            return self.gridwalk_limit > 0
-        return self.fakegod_limit > 0
 
     def limit_for(self, action_type: str) -> int:
         if action_type == 'pass':
@@ -484,7 +465,6 @@ class ActivityShikigami(ConfigBase):
                     str(old_climb.get('run_sequence', 'pass,ap,ap100,boss')).split(',')
                 }
                 general.update(
-                    enable_climb=bool(modes.intersection(CLIMB_TYPES)),
                     enable_climb_easy='pass' in modes,
                     enable_climb_ap='ap' in modes,
                     enable_climb_ap100='ap100' in modes,
