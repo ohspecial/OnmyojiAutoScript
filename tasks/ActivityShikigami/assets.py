@@ -178,7 +178,8 @@ class ActivityShikigamiAssets:
 
 	# Ocr Rule Assets
 	# 门票数量
-	O_PASS_TICKET = RuleOcr(roi=(1145,14,81,35), area=(1145,14,81,35), mode="Digit", method="Default", keyword="", name="pass_ticket")
+	O_PASS_TICKET = RuleOcr(roi=(1145,14,81,35), area=(1145,14,81,35), mode="Single", method="Default", keyword="", name="pass_ticket")
+	O_GRIDWALK_REMAINING_CHALLENGES = RuleOcr(roi=(30,145,191,30), area=(30,145,191,30), mode="Single", method="Default", keyword="", name="gridwalk_remaining_challenges")
 
 
 	# Image Rule Assets

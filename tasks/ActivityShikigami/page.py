@@ -138,7 +138,7 @@ page_climb_pass.connect(PAGE_ACT_GENERAL_1, GlobalGameAssets.I_UI_BACK_YELLOW, k
 page_climb_ap100 = Page(ActivityShikigamiAssets.I_CLIMB_MODE_AP100, key='page_climb_ap100', name='page_climb_ap100', category='activity_shikigami')
 page_climb_ap100.connect(page_act, GlobalGameAssets.I_UI_BACK_YELLOW, key='climb_ap100->activity')
 
-page_climb_boss = Page(ActivityShikigamiAssets.I_AS_BOSS_FIRE, key='page_climb_boss', name='page_climb_boss', category='activity_shikigami')
+page_climb_boss = Page(all_of(ActivityShikigamiAssets.I_PAGE_CHECK_BATTLE_BOSS, ActivityShikigamiAssets.I_AS_BOSS_FIRE), key='page_climb_boss', name='page_climb_boss', category='activity_shikigami')
 page_climb_boss.connect(page_act, GlobalGameAssets.I_UI_BACK_YELLOW, key='climb_boss->activity')
 
 # 罪狱试炼从活动主页直接进入。其他路线只在相应活动入口开放时使用。

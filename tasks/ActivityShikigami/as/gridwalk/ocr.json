@@ -3,9 +3,18 @@
     "itemName": "pass_ticket",
     "roiFront": "1145,14,81,35",
     "roiBack": "1145,14,81,35",
-    "mode": "Digit",
+    "mode": "Single",
     "method": "Default",
     "keyword": "",
     "description": "牌中幻境右上角门票数量，避开左侧票券图标"
+  },
+  {
+    "itemName": "gridwalk_remaining_challenges",
+    "roiFront": "30,145,191,30",
+    "roiBack": "30,145,191,30",
+    "mode": "Single",
+    "method": "Default",
+    "keyword": "",
+    "description": "牌中幻境左侧剩余挑战次数，包含标签及单位"
   }
 ]
