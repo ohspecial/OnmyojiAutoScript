@@ -1,0 +1,8 @@
+[
+  {
+    "itemName": "safe_random_click_area_act",
+    "roiFront": "15,180,95,240",
+    "roiBack": "15,180,95,240",
+    "description": "活动结算左侧安全点击区"
+  }
+]

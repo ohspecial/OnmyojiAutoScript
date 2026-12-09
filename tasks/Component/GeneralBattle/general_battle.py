@@ -658,6 +658,9 @@ class GeneralBattle(GeneralBuff, GeneralBattleAssets):
             self.random_click_swipt()
         return BattleAction.CONTINUE
 
+    def _battle_settlement_click(self):
+        return random_click()
+
     def _handle_result(self, context: BattleContext, config: GeneralBattleConfig) -> BattleAction:
         """处理结算页面逻辑。
 
@@ -672,7 +675,7 @@ class GeneralBattle(GeneralBuff, GeneralBattleAssets):
         context.is_win = not self.appear(self.I_FALSE, threshold=0.8)
         if context.last_page != page_battle_result:
             self.device.click_record_clear()
-        self.click(random_click(), interval=0.8)
+        self.click(self._battle_settlement_click(), interval=0.8)
         return BattleAction.CONTINUE
 
     def _handle_reward(self, context: BattleContext, config: GeneralBattleConfig) -> BattleAction:
@@ -692,7 +695,7 @@ class GeneralBattle(GeneralBuff, GeneralBattleAssets):
         self.appear_then_click(self.I_GB_SKIN_CONFIRM, interval=0.8)
         if context.last_page != page_reward:
             self.device.click_record_clear()
-        self.click(random_click(), interval=0.8)
+        self.click(self._battle_settlement_click(), interval=0.8)
         return BattleAction.CONTINUE
 
     def _handle_missing_battle_page(self, context: BattleContext, config: GeneralBattleConfig,

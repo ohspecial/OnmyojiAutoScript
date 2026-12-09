@@ -1,0 +1,11 @@
+[
+  {
+    "itemName": "pass_ticket",
+    "roiFront": "1145,14,81,35",
+    "roiBack": "1145,14,81,35",
+    "mode": "Digit",
+    "method": "Default",
+    "keyword": "",
+    "description": "牌中幻境右上角门票数量，避开左侧票券图标"
+  }
+]

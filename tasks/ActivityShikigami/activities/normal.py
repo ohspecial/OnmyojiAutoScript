@@ -1,335 +1,520 @@
-from time import sleep
+"""当期爬塔独有页面与执行逻辑。"""
 
-from module.atom.ocr import RuleOcr
-from module.base.timer import Timer
+from datetime import datetime
+import random
+import time
+
+from module.exception import GameStuckError
 from module.logger import logger
-from tasks.ActivityShikigami.base_act import BaseAct
+from tasks.ActivityShikigami.base_act import ActivityResourceNotEnough
 import tasks.ActivityShikigami.page as pages
-from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
-from tasks.Component.GeneralBattle.general_battle import BattleAction, BattleContext, ExitMatcher
-from tasks.GameUi.page import all_of, conditional_action, not_
 
 
-class _MapEntryOcr(RuleOcr):
-    def filter(self, boxed_results, keyword=None):
-        # 大范围内含多个入口，必须命中完整名称，不能沿用通用 OCR 的单字兜底。
-        keyword = self.keyword if keyword is None else keyword
-        return [
-            index for index, result in enumerate(boxed_results)
-            if keyword in "".join(result.ocr_text.split())
-        ]
+class NormalClimbAct:
+    """体力、门票、首领和百体四种爬塔战斗。"""
 
+    CLIMB_OCR_REDIRECT_AFTER_CORRECTIONS = 5
 
-class NormalClimbAct(BaseAct):
-    """普通爬塔活动"""
+    def run_boss(self):
+        logger.hr('Start activity: Boss', 1)
+        self._run_climb_type('boss')
 
-    def _exit_matcher(self) -> ExitMatcher | None:
-        return all_of(
-            not_(self.I_BOSS_DAMAGE_REPORT),
-            pages.any_of(
-                self.I_CHECK_BATTLE_MAIN, self.I_CLIMB_MODE_AP100,
-                self.I_ACT_FIRE, self.I_AS_BOSS_FIRE, self.I_BOSS_CHALLENGE,
-            ),
-        )
-
-    def _activity_home_matcher(self):
-        return all_of(
-            not_(pages.any_of(
-                self.I_CHECK_BATTLE_MAIN, self.I_CLIMB_MODE_AP100,
-                self.I_BOSS_CHALLENGE, self.I_BOSS_DAMAGE_REPORT,
-            )),
-            self.O_ENTER_MAP,
-        )
-
-    def _activity_map_matcher(self):
-        return all_of(
-            not_(pages.any_of(
-                self.I_CHECK_BATTLE_MAIN, self.I_CLIMB_MODE_AP100,
-                self.I_BOSS_CHALLENGE, self.I_BOSS_DAMAGE_REPORT,
-            )),
-            pages.any_of(
-                self.O_MAP_TITLE, self.O_ENTER_PASS, self.O_ENTER_AP, self.O_ENTER_AP100,
-            ),
-        )
-
-    def before_run(self):
-        super().before_run()
-        for name in ("O_ENTER_PASS", "O_ENTER_AP", "O_ENTER_AP100"):
-            rule = getattr(self, name)
-            # 每个任务实例独立保存 OCR 得到的点击位置。
-            setattr(self, name, _MapEntryOcr(
-                name=rule.name, mode="Full", method=rule.method,
-                roi=rule.roi, area=rule.roi, keyword=rule.keyword,
-            ))
-        page_act = self.navigator.resolve_page(pages.page_act)
-        page_main = self.navigator.resolve_page(pages.page_main)
-        page_act_pass = self.navigator.resolve_page(pages.page_act_pass)
-        page_act_ap = self.navigator.resolve_page(pages.page_act_ap)
-        page_act_ap100 = self.navigator.resolve_page(pages.page_act_ap100)
-        page_act_map = self.navigator.resolve_page(pages.page_act_map)
-        page_act_boss = self.navigator.resolve_page(pages.page_act_boss)
-        page_result = self.navigator.resolve_page(pages.page_battle_result)
-        page_result.recognizer = pages.any_of(
-            self.I_BOSS_DAMAGE_REPORT, page_result.recognizer,
-        )
-        # 中途启动或切换副本时也可能停在分享页，导航的通用空白点击不能触发分享。
-        page_result.on_enter_success = [
-            conditional_action(not_(self.I_BOSS_DAMAGE_REPORT), action)
-            for action in page_result.on_enter_success
-        ]
-        self._challenge_type = None
-        self._map_ticket_counts = {}
-
-        # 普通三个副本从磐长故地地图切换，首领入口单独位于活动主页右侧。
-        # 只调整当前任务的页面副本，保留其他活动的全局页面定义。
-        # 庭院静态页面可能早于活动资源加载，启动时用当前任务的入口规则重新绑定。
-        page_main.connect(page_act, self.I_MAIN_GOTO_ACT, key="page_main->page_act")
-        page_act.recognizer = self._activity_home_matcher()
-        page_act.remove_transition(destination=page_act_map)
-        page_act.connect(page_act_map, self.O_ENTER_MAP, key="page_act->page_act_map")
-        page_act_map.clear_transitions()
-        page_act_map.recognizer = self._activity_map_matcher()
-        # 阵前战报弹窗不遮挡地图标题，到达地图时也要尝试关闭。
-        page_act_map.add_enter_success_hooks(self.I_UI_BACK_RED)
-        page_act_map.add_enter_failure_hooks(self.I_UI_BACK_RED)
-        page_act_map.connect(
-            page_act, self.I_UI_BACK_CIRCLE, key="page_act_map->page_act",
-        )
-        for climb_type, page, enter, recognizer in (
-            ("pass", page_act_pass, self._enter_pass_challenge, self.I_CHECK_BATTLE_MAIN),
-            ("ap", page_act_ap, self._enter_ap_challenge, self.I_CHECK_BATTLE_MAIN),
-            ("ap100", page_act_ap100, self._enter_ap100_challenge, self.I_CLIMB_MODE_AP100),
-        ):
-            page.clear_transitions()
-            page.on_enter_failure.clear()
-            page.recognizer = all_of(
-                not_(pages.any_of(self.I_BOSS_CHALLENGE, self.I_BOSS_DAMAGE_REPORT)),
-                recognizer,
-                lambda task, mode=climb_type: task._challenge_type == mode,
-            )
-            page_act_map.connect(page, enter, key=f"page_act_map->page_act_{climb_type}")
-            page.connect(
-                page_act_map, self._return_to_activity_map,
-                key=f"page_act_{climb_type}->page_act_map",
-            )
-        page_act_boss.clear_transitions()
-        # 首领标题唯一，重启或从式神录返回时无需依赖上一次副本类型。
-        page_act_boss.recognizer = all_of(
-            not_(self.I_BOSS_DAMAGE_REPORT), self.I_BOSS_CHALLENGE,
-        )
-        page_act.remove_transition(destination=page_act_boss)
-        page_act.connect(
-            page_act_boss, self._enter_boss_challenge, key="page_act->page_act_boss",
-        )
-        page_act_boss.connect(
-            page_act, self._return_to_activity_home, key="page_act_boss->page_act",
-        )
-        self.navigator.add_unknown_closer(self.I_UI_BACK_RED, self.I_UI_BACK_CIRCLE)
-        # 启动时先返回副本切换地图，确定当前进入的是哪一种挑战。
-        self.goto_page(pages.page_act_map)
-
-    def _capture_map_tickets(self, mode: str):
-        """进入副本前读取地图次数，避免旧副本 OCR 空值被当成零票。"""
-        rule = getattr(self, f"O_MAP_REMAIN_{mode.upper()}")
-        self._map_ticket_counts.pop(mode, None)
-        for attempt in range(3):
-            text = rule.ocr_single(self.device.image).strip()
-            if text.isdecimal():
-                remaining = int(text)
-                self._map_ticket_counts[mode] = (remaining, self.count_map[mode])
-                logger.info(f"Map {mode} remaining challenges: {remaining}")
+    def run_climb(self):
+        logger.hr('Start activity: Climb', 1)
+        for action_type in self.conf.general_config.climb_sequence_v:
+            if self.time_limit_reached():
                 return
-            if attempt < 2:
-                self.screenshot()
-        logger.warning(f"Map {mode} remaining challenges unreadable; check battle entry instead")
+            if action_type in ('pass_easy', 'pass_hard'):
+                self._run_climb_type('pass', pass_mode=action_type[5:])
+            else:
+                self._run_climb_type(action_type)
 
-    def check_tickets_enough(self) -> bool:
-        if self.climb_type == "boss":
-            # 右下角显示已领取/总奖励次数；空识别不能当成奖励已领完。
-            for _ in range(3):
-                self.screenshot()
-                current, remaining, total = self.O_BOSS_REWARD_COUNT.ocr_digit_counter(
-                    self.device.image,
-                )
-                if total > 0 and 0 <= current <= total:
-                    logger.info(f"Boss extra rewards: {current}/{total}")
-                    return remaining > 0
-            logger.warning("Boss reward count unreadable; check battle entry instead")
-            return True
-        if self.climb_type not in ("pass", "ap", "ap100"):
-            return super().check_tickets_enough()
-        snapshot = self._map_ticket_counts.get(self.climb_type)
-        if snapshot is None:
-            # 次数无法识别时交给进入战斗的不足提示和点击上限兜底。
-            return True
-        remaining, count_at_entry = snapshot
-        remaining -= self.count_map[self.climb_type] - count_at_entry
-        logger.info(f"{self.climb_type} remaining challenges: {max(remaining, 0)}")
-        return remaining > 0
-
-    def _enter_pass_challenge(self) -> bool:
-        timer = Timer(60).start()
-        tickets_checked = False
-        pass_selected = False
-        while not timer.reached():
-            self.screenshot()
-            if self.appear(self.I_CHECK_BATTLE_MAIN):
-                self._challenge_type = "pass"
-                return True
-            if self.appear(self.I_UI_BACK_RED) and self.appear(self.I_PASS_4):
-                break
-            if self.appear(self.I_UI_BACK_RED):
-                self.appear_then_click(self.I_UI_BACK_RED, interval=1)
-                continue
-            if self.appear_then_click(self.I_UI_CONFIRM, interval=0.5):
-                continue
-            if self.appear_then_click(self.I_UI_CONFIRM_SAMLL, interval=0.5):
-                continue
-            if self._activity_map_matcher().evaluate(self):
-                if not tickets_checked:
-                    self._capture_map_tickets("pass")
-                    tickets_checked = True
-                if not pass_selected:
-                    pass_selected = self.ocr_appear_click(self.O_ENTER_PASS, interval=1.5)
-                    continue
-                # 战场攻占选中后仍留在地图，继续选择中央的战斗目标。
-            if not self.appear(self.I_PASS_3):
-                continue
-            if self.appear_then_click(self.I_PASS_1, interval=1.5):
-                continue
-            if self.appear_then_click(self.I_PASS_2, interval=1.5):
-                continue
-        else:
-            logger.warning("Enter occupation reward screen timed out")
-            return False
-
-        logger.info("Enter occupation reward screen")
-        clicks = [self.C_PASS_5, self.C_PASS_6, self.C_PASS_7, self.C_PASS_8, self.C_PASS_9]
-        index = 0
-        timer.reset()
-        while not timer.reached():
-            self.screenshot()
-            if self.appear(self.I_CHECK_BATTLE_MAIN):
-                self._challenge_type = "pass"
-                logger.info("Enter challenge screen")
-                return True
-            if self.click(clicks[index], interval=1.5):
-                sleep(1)
-            index = (index + 1) % len(clicks)
-        logger.warning("Enter pass challenge screen timed out")
-        return False
-
-    def _enter_ap_challenge(self) -> bool:
-        timer = Timer(30).start()
-        tickets_checked = False
-        while not timer.reached():
-            self.screenshot()
-            if self.appear(self.I_CHECK_BATTLE_MAIN):
-                self._challenge_type = "ap"
-                return True
-            if self.appear(self.I_UI_BACK_RED):
-                self.appear_then_click(self.I_UI_BACK_RED, interval=1)
-                continue
-            if self._activity_map_matcher().evaluate(self):
-                if not tickets_checked:
-                    self._capture_map_tickets("ap")
-                    tickets_checked = True
-                self.ocr_appear_click(self.O_ENTER_AP, interval=1)
-        logger.warning("Enter ap challenge screen timed out")
-        return False
-
-    def _enter_ap100_challenge(self) -> bool:
-        timer = Timer(30).start()
-        tickets_checked = False
-        while not timer.reached():
-            self.screenshot()
-            if self.appear(self.I_CLIMB_MODE_AP100):
-                self._challenge_type = "ap100"
-                return True
-            if self.appear(self.I_UI_BACK_RED):
-                self.appear_then_click(self.I_UI_BACK_RED, interval=1)
-                continue
-            if self._activity_map_matcher().evaluate(self):
-                if not tickets_checked:
-                    self._capture_map_tickets("ap100")
-                    tickets_checked = True
-                self.ocr_appear_click(self.O_ENTER_AP100, interval=1)
-        logger.warning("Enter ap100 challenge screen timed out")
-        return False
-
-    def _enter_boss_challenge(self) -> bool:
-        timer = Timer(30).start()
-        while not timer.reached():
-            self.screenshot()
-            # 结算分享页必须关闭后才能继续识别挑战入口。
-            if self.appear(self.I_BOSS_DAMAGE_REPORT) or self.appear(self.I_UI_BACK_RED):
-                self.appear_then_click(self.I_UI_BACK_RED, interval=1)
-                continue
-            if self.appear(self.I_BOSS_CHALLENGE):
-                self._challenge_type = "boss"
-                return True
-            if self._activity_home_matcher().evaluate(self):
-                self.appear_then_click(self.I_BOSS_HOME_ENTRY, interval=1)
-        logger.warning("Enter boss challenge screen timed out")
-        return False
-
-    def _return_to_activity_home(self) -> bool:
-        timer = Timer(30).start()
-        while not timer.reached():
-            self.screenshot()
-            if self.appear(self.I_BOSS_DAMAGE_REPORT) or self.appear(self.I_UI_BACK_RED):
-                self.appear_then_click(self.I_UI_BACK_RED, interval=1.5)
-                continue
-            if self._activity_home_matcher().evaluate(self):
-                self._challenge_type = None
-                return True
-            if self.appear_then_click(self.I_UI_BACK_CIRCLE, interval=1.5):
-                continue
-            self.appear_then_click(self.I_UI_BACK_YELLOW, interval=1.5)
-        logger.warning("Return from boss to activity home timed out")
-        return False
-
-    def _handle_result(
-        self, context: BattleContext, config: GeneralBattleConfig,
-    ) -> BattleAction:
-        if self.appear(self.I_BOSS_DAMAGE_REPORT):
-            # 图2不会靠空白处点击消失；只点击右上角红叉，等待返回首领挑战页。
-            context.reward_no_battle_ts = None
-            self.appear_then_click(self.I_UI_BACK_RED, interval=1.5)
-            return BattleAction.CONTINUE
-        return super()._handle_result(context, config)
-
-    def _return_to_activity_map(self) -> bool:
-        timer = Timer(30).start()
-        map_matcher = self._activity_map_matcher()
-        home_matcher = self._activity_home_matcher()
-        while not timer.reached():
-            self.screenshot()
-            # 战报弹窗上仍能识别地图标题，先关弹窗再确认返回成功。
-            if self.appear(self.I_UI_BACK_RED):
-                self.appear_then_click(self.I_UI_BACK_RED, interval=1.5)
-                continue
-            if map_matcher.evaluate(self):
-                self._challenge_type = None
-                return True
-            if home_matcher.evaluate(self):
-                # 如果已经退到活动主页，重新进地图，避免继续退到庭院。
-                self.ocr_appear_click(self.O_ENTER_MAP, interval=1.5)
-                continue
-            if self.appear_then_click(self.I_UI_BACK_CIRCLE, interval=1.5):
-                continue
-            if self.appear_then_click(self.I_UI_BACK_YELLOW, interval=2.5):
-                continue
-        logger.warning("Return to activity map timed out")
-        return False
-
-    def lock_team(self, battle_conf: GeneralBattleConfig):
-        enable = battle_conf.lock_team_enable
-        lock_rule = self.I_LOCK
-        unlock_rule = self.I_UNLOCK
-        if enable:
-            logger.info(f"Lock {self.climb_type} team")
-            self.ui_click(unlock_rule, stop=lock_rule, interval=1.5)
+    def _run_climb_type(self, action_type: str, pass_mode: str = None):
+        if action_type != 'ap' and not self._optional_climb_entry_available(action_type):
+            logger.info(f'当前活动未开放 {action_type} 挑战入口，跳过该模式')
             return
-        logger.info(f"Unlock {self.climb_type} team")
-        self.ui_click(lock_rule, stop=unlock_rule, interval=1.5)
+
+        if action_type == 'pass':
+            # 旧活动的独立门票挑战和两种难度共用门票。
+            self.goto_page(pages.page_climb_pass)
+            remain = self._read_shared_climb_tickets()
+            # 指定难度时只执行当前分支；兼容原有内部调用。
+            for pass_mode in ((pass_mode,) if pass_mode else ('hard', 'easy')):
+                pass_limit = self.conf.general_config.pass_limit_for(pass_mode)
+                if pass_limit <= 0:
+                    logger.info(f'Skip pass mode {pass_mode}: limit is 0')
+                    continue
+                if self.time_limit_reached():
+                    return
+                required = 5 if pass_mode == 'hard' else 1
+                if remain < required:
+                    logger.info(f'Skip pass mode {pass_mode}: tickets={remain}, required={required}')
+                    continue
+                self._run_climb_branch(action_type, pass_mode=pass_mode)
+                # 两种难度共用门票，前一分支消耗后更新余量再筛选下一分支。
+                remain = self._read_shared_climb_tickets()
+            self.current_pass_mode = None
+            return
+
+        self._run_climb_branch(action_type)
+
+    def _optional_climb_entry_available(self, action_type: str) -> bool:
+        """从活动实际入口判断旧门票、百体和首领模式是否开放。"""
+        self.screenshot()
+        destination = getattr(pages, f'page_climb_{action_type}')
+        if self.match_page_once(destination):
+            return True
+        if action_type == 'pass' and self.match_page_once(pages.PAGE_ACT_GENERAL_1):
+            return self.wait_until_appear(
+                self.I_GENERAL_1_TO_CLIMB, skip_first_screenshot=True, wait_time=2,
+            )
+
+        self.goto_page(pages.page_act)
+        entry = {
+            'pass': self.I_TO_GENERAL_1,
+            'ap100': self.I_TO_BATTLE_AP100,
+            'boss': self.I_TO_BATTLE_BOSS,
+        }[action_type]
+        return self.wait_until_appear(entry, skip_first_screenshot=True, wait_time=2)
+
+    def _read_shared_climb_tickets(self):
+        self.screenshot()
+        if self.appear(self.I_ORCHI_SELECT_NONE):
+            self.climb_consumable_count['pass'] = 0
+            self.climb_pending_consumption['pass'] = 0
+            self.climb_ocr_correction_rounds['pass'] = 0
+            logger.info(
+                'Climb ticket selector is empty; skip all pass modes'
+            )
+            return 0
+        return self._update_climb_consumable_count(
+            'pass', self.O_REMAIN_PASS.ocr_digit(self.device.image))
+
+    def _run_climb_branch(self, action_type: str, pass_mode: str = None):
+        logger.hr(f'Start climb type: {action_type}', 2)
+        self.current_action_type = action_type
+        self.current_pass_mode = pass_mode
+        destination = getattr(pages, f'page_climb_{action_type}')
+        self.goto_page(destination)
+        if pass_mode is not None:
+            self._sync_pass_difficulty(pass_mode)
+        self._sync_climb_team_lock(action_type)
+
+        while True:
+            if pass_mode is not None:
+                mode_limit = self.conf.general_config.pass_limit_for(pass_mode)
+                if self.pass_action_count[pass_mode] >= mode_limit:
+                    logger.info(
+                        f'Pass mode {pass_mode} count limit reached: '
+                        f'{self.pass_action_count[pass_mode]}/{mode_limit}'
+                    )
+                    return
+            if self.time_limit_reached():
+                return
+            self.screenshot()
+            if pages.handle_activity_overlays(self):
+                continue
+            if self.appear_then_click(
+                self.I_AUTOFIGHT,
+                action=self.C_RANDOM_CLOSE_AUTOFIGHT,
+                interval=1,
+            ):
+                continue
+            current_page = self.get_current_page()
+            if current_page == destination:
+                # 五倍卷只支持普通体力战斗，门票等分支不读取也不切换。
+                if action_type == 'ap':
+                    self._sync_climb_penta_pass()
+                if not self.prepare_next_action(action_type):
+                    return
+                self._handle_climb_drink_break()
+                try:
+                    self._run_climb_action(action_type, destination)
+                except ActivityResourceNotEnough:
+                    branch = f'/{pass_mode}' if pass_mode else ''
+                    logger.info(
+                        f'Climb resource exhausted: {action_type}{branch}'
+                    )
+                    # 困难门票不足时关闭提示，仅结束困难分支，随后可执行简单模式。
+                    self.screenshot()
+                    if self.appear_then_click(self.I_ACTIVITY_GENERAL_CLOSE_RED, interval=0):
+                        self.device.click_record_clear()
+                    return
+                continue
+            if current_page in (pages.page_battle_prepare, pages.page_battle):
+                self.run_general_battle(
+                    self.battle_config(action_type),
+                    battle_key=f'activity_{action_type}',
+                )
+                continue
+            if current_page == pages.page_reward:
+                self.click(self._battle_settlement_click(), interval=1.5)
+                continue
+            if current_page is None:
+                time.sleep(0.5)
+                continue
+            self.goto_page(destination)
+
+    def _start_climb_drink_timer(self, interval_range: tuple[int, int]) -> None:
+        limit_minutes = random.randint(*interval_range)
+        self._climb_drink_started_at = time.monotonic()
+        self._climb_drink_limit_seconds = limit_minutes * 60
+        self._climb_drink_interval_range = interval_range
+        logger.info(
+            'Climb drink timer started: '
+            f'limit={limit_minutes}m, '
+            f'range={interval_range[0]}-{interval_range[1]}m'
+        )
+
+    def _handle_climb_drink_break(self) -> None:
+        """爬塔内部连续运行达到间隔后，在下一场开始前暂停。"""
+        config = self.conf.general_config
+        if not config.climb_drink_break:
+            return
+
+        parts = config.climb_drink_interval.split(',')
+        interval_range = int(parts[0]), int(parts[1])
+        started_at = getattr(self, '_climb_drink_started_at', None)
+        previous_range = getattr(self, '_climb_drink_interval_range', None)
+        if started_at is None or previous_range != interval_range:
+            self._start_climb_drink_timer(interval_range)
+            return
+
+        elapsed = time.monotonic() - started_at
+        if elapsed < self._climb_drink_limit_seconds:
+            return
+
+        if random.random() < 0.9:
+            rest_minutes = random.triangular(2, 8, 5)
+            branch = 'short'
+        else:
+            rest_minutes = random.triangular(8, 20, 8)
+            branch = 'long_tail'
+        rest_seconds = max(120, min(1200, round(rest_minutes * 60)))
+        logger.info(
+            'Climb drink break started: '
+            f'elapsed={elapsed / 60:.1f}m, '
+            f'rest={rest_seconds / 60:.1f}m, distribution={branch}'
+        )
+        rest_started_at = datetime.now()
+        time.sleep(rest_seconds)
+        # 内部喝水休息不占用式神活动的任务时限。
+        self.start_time += datetime.now() - rest_started_at
+        logger.info('Climb drink break finished; continue current climb task')
+        self._start_climb_drink_timer(interval_range)
+
+    def _run_climb_action(self, action_type: str, destination):
+        if not self._climb_resource_available(action_type):
+            raise ActivityResourceNotEnough
+
+        soul_action_type = action_type
+        if action_type == 'pass' and self.current_pass_mode == 'hard':
+            soul_action_type = 'pass_hard'
+            logger.info('Pass hard mode uses its own soul preset')
+        self.switch_soul_for(
+            soul_action_type,
+            self.I_BATTLE_MAIN_TO_RECORDS,
+            return_page=destination,
+            exit_records=True,
+        )
+        if action_type == 'pass' and self.current_pass_mode is not None:
+            # 首次切换御魂返回后重新确认难度，避免页面往返重置选择。
+            self._sync_pass_difficulty(self.current_pass_mode)
+        entered = self._enter_climb_battle(action_type)
+        if not entered:
+            raise ActivityResourceNotEnough
+
+        self._record_climb_consumption(action_type)
+        self.record_action(action_type)
+        if action_type == 'pass' and self.current_pass_mode is not None:
+            self.pass_action_count[self.current_pass_mode] += 1
+            mode_limit = self.conf.general_config.pass_limit_for(
+                self.current_pass_mode
+            )
+            logger.info(
+                f'Pass mode {self.current_pass_mode} action count: '
+                f'{self.pass_action_count[self.current_pass_mode]}/{mode_limit}'
+            )
+        self.run_general_battle(
+            self.battle_config(action_type),
+            battle_key=f'activity_{action_type}',
+        )
+
+    def _climb_fire_rule(self, action_type: str):
+        return {
+            'ap': self.I_ACT_FIRE_AP,
+            'ap100': self.I_ACT_FIRE_AP100,
+            'pass': self.I_AS_PASS_FIRE,
+            'boss': self.I_AS_BOSS_FIRE,
+        }[action_type]
+
+    def _climb_penta_enabled(self, action_type: str) -> bool:
+        """返回当前体力分支是否实际启用了五倍挑战。"""
+        return (
+            action_type == 'ap'
+            and self.penta_pass_active
+            and self.climb_consumable_count['penta_pass'] > 0
+        )
+
+    def _climb_resource_consumption(self, action_type: str) -> int:
+        """返回当前分支一场战斗应消耗的主资源数量。"""
+        if action_type == 'ap':
+            return 30 if self._climb_penta_enabled(action_type) else 6
+        hard_pass = (
+            action_type == 'pass'
+            and self.current_pass_mode == 'hard'
+        )
+        return 5 if hard_pass else 1
+
+    def _climb_ap_pass_consumption(self, action_type: str) -> int:
+        """返回体力挑战门票的单场消耗量。"""
+        return 5 if self._climb_penta_enabled(action_type) else 1
+
+    def _record_climb_consumption(self, action_type: str) -> None:
+        """成功进入战斗时保存本场不可变的资源消耗快照。"""
+        penta_enabled = self._climb_penta_enabled(action_type)
+        resource_consumption = self._climb_resource_consumption(action_type)
+        penta_consumption = 1 if penta_enabled else 0
+        # 体力不再通过 OCR 跟踪；体力分支只记录并检查活动门票。
+        if action_type != 'ap':
+            self.climb_pending_consumption[action_type] = resource_consumption
+        ap_pass_consumption = '-'
+        if action_type == 'ap':
+            ap_pass_consumption = self._climb_ap_pass_consumption(action_type)
+            self.climb_pending_consumption['ap_pass'] = ap_pass_consumption
+        self.climb_pending_consumption['penta_pass'] = penta_consumption
+        logger.info(
+            'Record climb consumption snapshot: '
+            f'resource={action_type}:'
+            f'{resource_consumption if action_type != "ap" else "untracked"}, '
+            f'ap_pass={ap_pass_consumption}, '
+            f'penta_pass={penta_consumption}'
+        )
+
+    def _sync_climb_penta_pass(self) -> None:
+        """按通用配置及剩余数量同步五倍卷开关。"""
+        configured = self.conf.general_config.use_penta_pass
+        remain = None
+        desired_enabled = False
+        pending_consumption = self.climb_pending_consumption['penta_pass']
+        if configured or pending_consumption > 0:
+            raw_remain = self.O_REMAIN_PENTA_PASS.ocr_digit(
+                self.device.image
+            )
+            remain = self._update_climb_consumable_count(
+                'penta_pass', raw_remain
+            )
+            desired_enabled = configured and remain > 0
+            if not desired_enabled:
+                logger.info('Climb penta pass exhausted; disable penta mode')
+
+        self.ui_click_until_appear(
+            self.I_FIGHT_PENTA_DISUSE,
+            page_check=self.I_ACT_FIRE_AP,
+            expected_present=not desired_enabled,
+            interval=0.5,
+        )
+        self.penta_pass_active = desired_enabled
+        logger.debug(
+            'Climb penta mode synchronized: '
+            f'enabled={desired_enabled}, remain={remain}'
+        )
+
+    def _sync_pass_difficulty(self, mode: str) -> None:
+        """点击并确认门票简单/困难分支，失败三次后报错。"""
+        if mode == 'hard':
+            target_rule = self.I_CHECK_CLIMB_HARD
+            click_rule = self.C_CL_SELECT_HARD
+        elif mode == 'easy':
+            target_rule = self.I_CHECK_CLIMB_EASY
+            click_rule = self.C_CL_SELECT_EASY
+        else:
+            raise ValueError(f'Unsupported pass mode: {mode}')
+
+        for attempt in range(1, 4):
+            self.screenshot()
+            if self.appear(target_rule):
+                logger.info(f'Pass mode ready: {mode}')
+                return
+            self.click(click_rule, interval=0)
+            if self.wait_until_appear(target_rule, wait_time=3):
+                self.device.click_record_clear()
+                logger.info(
+                    f'Pass mode selected: {mode}, attempt={attempt}/3'
+                )
+                return
+            logger.warning(
+                f'Pass mode selection timeout: {mode}, attempt={attempt}/3'
+            )
+
+        raise GameStuckError(
+            f'Failed to select pass mode {mode} after 3 attempts'
+        )
+
+    @staticmethod
+    def _normalize_climb_consumable_count(
+            name: str,
+            raw_count: int,
+            previous_count: int,
+            expected_consumption: int,
+    ) -> int:
+        """根据上一场消耗快照修正任意爬塔资源的 OCR 异常下降。"""
+        if previous_count < 0:
+            if raw_count <= 0:
+                logger.info(
+                    f'Climb {name} count is 0 on entry; resource exhausted'
+                )
+            return max(raw_count, 0)
+
+        if expected_consumption <= 0:
+            return max(raw_count, 0)
+
+        expected_count = max(previous_count - expected_consumption, 0)
+        if raw_count < expected_count:
+            logger.warning(
+                f'Climb {name} OCR decreased beyond consumption snapshot: '
+                f'previous={previous_count}, raw={raw_count}, '
+                f'consumption={expected_consumption}, '
+                f'corrected={expected_count}'
+            )
+            return expected_count
+
+        if raw_count < previous_count:
+            logger.info(
+                f'Climb {name} count decreased: '
+                f'{previous_count} -> {raw_count}, '
+                f'expected_consumption={expected_consumption}'
+            )
+        return raw_count
+
+    def _update_climb_consumable_count(
+            self, name: str, raw_count: int
+    ) -> int:
+        """用公共修复器更新一种爬塔资源，并消费其待确认快照。"""
+        previous_count = self.climb_consumable_count[name]
+        expected_consumption = self.climb_pending_consumption[name]
+        expected_count = max(previous_count - expected_consumption, 0)
+        correction_required = (
+            previous_count >= 0
+            and expected_consumption > 0
+            and raw_count < expected_count
+        )
+        if correction_required:
+            correction_rounds = self.climb_ocr_correction_rounds[name] + 1
+            self.climb_ocr_correction_rounds[name] = correction_rounds
+        else:
+            correction_rounds = 0
+            self.climb_ocr_correction_rounds[name] = 0
+
+        if (
+            correction_required
+            and correction_rounds
+            >= self.CLIMB_OCR_REDIRECT_AFTER_CORRECTIONS
+        ):
+            remain = max(raw_count, 0)
+            self.climb_ocr_correction_rounds[name] = 0
+            logger.warning(
+                f'Climb {name} OCR stayed abnormal for '
+                f'{correction_rounds} rounds; redirect cached count: '
+                f'previous={previous_count}, raw={raw_count}, '
+                f'expected={expected_count}'
+            )
+        else:
+            remain = self._normalize_climb_consumable_count(
+                name=name,
+                raw_count=raw_count,
+                previous_count=previous_count,
+                expected_consumption=expected_consumption,
+            )
+        self.climb_consumable_count[name] = remain
+        self.climb_pending_consumption[name] = 0
+        logger.info(
+            f'Climb {name} remain: raw={raw_count}, normalized={remain}, '
+            f'previous={previous_count}, '
+            f'expected_consumption={expected_consumption}, '
+            f'correction_rounds={correction_rounds}'
+        )
+        return remain
+
+    def _enter_climb_battle(self, action_type: str) -> bool:
+        click_times = 0
+        max_times = random.randint(3, 5)
+        fire_rule = self._climb_fire_rule(action_type)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            self.screenshot()
+            if self.is_in_battle(False):
+                return True
+            if click_times >= max_times:
+                logger.warning(f'{action_type} cannot enter battle, click reach max times')
+                raise ActivityResourceNotEnough
+            if self.appear(self.I_ACTIVITY_GENERAL_CLOSE_RED, interval=1):
+                pages.handle_activity_overlays(self)
+                logger.warning(f'{action_type} cannot enter battle, resource dialog appeared')
+                raise ActivityResourceNotEnough
+            if self.appear_then_click(self.I_UI_CONFIRM_SAMLL, interval=1) or \
+                    self.appear_then_click(self.I_UI_CONFIRM, interval=1):
+                continue
+            if self.appear_then_click(fire_rule, interval=1):
+                self.device.click_record_clear()
+                click_times += 1
+                logger.info(f'Try click fire, remain times[{max_times - click_times}]')
+            time.sleep(0.2)
+        raise GameStuckError(f'Climb challenge did not start: {action_type}')
+
+    def _sync_climb_team_lock(self, action_type: str):
+        unlock_rule = {
+            'ap': self.I_AP_UNLOCK,
+            'ap100': self.I_AP100_UNLOCK,
+            'pass': self.I_UNLOCK,
+            'boss': self.I_UNLOCK,
+        }[action_type]
+        self._sync_activity_team_lock(action_type, unlock_rule, self._climb_fire_rule(action_type))
+
+    def _climb_resource_available(self, action_type: str) -> bool:
+        logger.hr(f'Check {action_type} resource')
+        self.screenshot()
+        if action_type == 'pass':
+            raw_remain = self.O_REMAIN_PASS.ocr_digit(self.device.image)
+        elif action_type == 'ap':
+            raw_ap_pass = self.O_REMAIN_AP_PASS.ocr_digit(
+                self.device.image
+            )
+        elif action_type == 'boss':
+            _, raw_remain, _ = self.O_REMAIN_BOSS.ocr_digit_counter(self.device.image)
+        else:
+            raw_remain = self.O_REMAIN_AP100.ocr_digit(self.device.image)
+
+        remain = None
+        if action_type != 'ap':
+            remain = self._update_climb_consumable_count(
+                action_type, raw_remain
+            )
+        ap_pass_remain = None
+        if action_type == 'ap':
+            ap_pass_remain = self._update_climb_consumable_count(
+                'ap_pass', raw_ap_pass
+            )
+        required = (
+            self._climb_resource_consumption(action_type)
+            if action_type != 'ap'
+            else None
+        )
+        ap_pass_required = (
+            self._climb_ap_pass_consumption(action_type)
+            if action_type == 'ap'
+            else None
+        )
+        if (remain is not None and remain < required) or (
+            ap_pass_remain is not None
+            and ap_pass_remain < ap_pass_required
+        ):
+            logger.info(
+                f'Climb {action_type} resource below branch requirement: '
+                f'remain={remain}, required={required}, '
+                f'ap_pass_remain={ap_pass_remain}, '
+                f'ap_pass_required={ap_pass_required}, '
+                f'mode={self.current_pass_mode}'
+            )
+            return False
+        return True
