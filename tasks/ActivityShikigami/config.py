@@ -99,37 +99,43 @@ BATTLE_TYPES = ('rich_man', *CLIMB_TYPES, 'pass_hard', 'boss', 'fakegod', 'gridw
 class GeneralConfig(ConfigBase):
     enable_gridwalk: bool = Field(default=True, title='启用牌中幻境（走格子）')
     enable_climb: bool = Field(default=True, title='启用爬塔')
-    enable_boss: bool = Field(default=False, title='启用首领')
-    enable_exploration: bool = Field(default=False, title='启用探索')
+    enable_boss: bool = Field(default=False, title='启用首领挑战')
+    enable_exploration: bool = Field(default=False, title='启用活动探索')
     enable_rich_man: bool = Field(default=False, title='启用大富翁')
-    enable_fake_god: bool = Field(default=False, title='启用伪神')
-    enable_climb_ap: bool = Field(default=True, title='爬塔-体力')
-    enable_climb_easy: bool = Field(default=False, title='爬塔-简单')
-    enable_climb_hard: bool = Field(default=False, title='爬塔-困难')
-    enable_climb_ap100: bool = Field(default=False, title='爬塔-百体')
-    enable_exp_main: bool = Field(default=True, title='探索-主线')
-    enable_exp_encounter: bool = Field(default=True, title='探索-遭遇战')
-    enable_exp_branch: bool = Field(default=True, title='探索-支线')
-    throw_limit: int = Field(default=0, title='投掷次数', ge=0)
-    ap_limit: int = Field(default=0, title='体力战斗次数', ge=0)
+    enable_fake_god: bool = Field(default=False, title='启用伪神降临', description='预留玩法，等待复刻后适配入口。')
+    enable_climb_ap: bool = Field(default=True, title='体力爬塔')
+    enable_climb_easy: bool = Field(default=False, title='旧门票爬塔（简单）')
+    enable_climb_hard: bool = Field(default=False, title='旧门票爬塔（困难）')
+    enable_climb_ap100: bool = Field(default=False, title='百体爬塔')
+    enable_exp_main: bool = Field(default=True, title='探索主线')
+    enable_exp_encounter: bool = Field(default=True, title='探索遭遇战')
+    enable_exp_branch: bool = Field(default=True, title='探索支线')
+    throw_limit: int = Field(default=0, title='大富翁投掷次数', ge=0)
+    ap_limit: int = Field(default=0, title='体力爬塔战斗次数', ge=0)
     pass_limit: str = Field(
         default='0',
-        title='门票战斗次数',
-        description='按“简单次数,困难次数”填写，单个数字表示简单次数。',
+        title='旧门票爬塔战斗次数',
+        description='填写“简单场数,困难场数”，单个数字表示简单场数。本期识别到牌中幻境时，'
+                    '可沿用已启用的旧门票场数。牌中幻境已单独启用并设置场数时，优先使用它的上限。',
     )
     boss_limit: int = Field(default=0, title='首领挑战次数', ge=0)
     ap100_limit: int = Field(default=0, title='百体战斗次数', ge=0)
     fakegod_limit: int = Field(default=0, title='伪神行动次数', ge=0)
-    gridwalk_limit: int = Field(default=0, title='牌中幻境战斗次数', ge=0)
+    gridwalk_limit: int = Field(
+        default=0,
+        title='牌中幻境战斗次数',
+        description='完成一场战斗计一次。填 0 时，识别到本期牌中幻境后仍可沿用已启用的旧门票场数。',
+        ge=0,
+    )
     limit_time: Time = Field(
         default=Time(hour=1, minute=30),
-        title='总限制时间',
+        title='活动总运行时间',
         description='达到设定时间后，在下一次行动前停止。',
     )
     active_souls_clean: bool = Field(
         default=False,
-        title='Active Souls Clean',
-        description='active_souls_clean_help',
+        title='结束后安排御魂清理',
+        description='版本活动结束后安排下一次御魂清理。此功能需要已启用御魂清理任务。',
     )
     random_sleep: bool = Field(
         default=False,
@@ -144,7 +150,7 @@ class GeneralConfig(ConfigBase):
     climb_drink_break: bool = Field(
         default=False,
         title='爬塔定时休息',
-        description='在两场战斗之间暂停。',
+        description='到达下方设定的间隔后，在下一场爬塔战斗前休息。休息时长不计入活动总运行时间。',
     )
     climb_drink_interval: str = Field(
         default='60,120',
@@ -329,35 +335,54 @@ class GeneralConfig(ConfigBase):
 
 
 SOUL_ACTIONS = ('exp_encounter', *BATTLE_TYPES)
+ACTIVITY_SOUL_PRESET_HELP = '用英文逗号分隔预设组和队伍。填“1,2”按编号选择，也可填“预设组名,队伍名”按名称识别。'
 
 
 class SwitchSoulConfig(BaseModel):
-    enable_switch_exp_encounter: bool = Field(default=False, title='enable')
-    exp_encounter_group_team: str = Field(default='-1,-1', title='switch_group_team', description='switch_group_team_help')
+    enable_switch_exp_encounter: bool = Field(default=False, title='遭遇战切换御魂')
+    exp_encounter_group_team: str = Field(
+        default='-1,-1', title='遭遇战御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
+    )
 
-    enable_switch_rich_man: bool = Field(default=False, title='enable')
-    rich_man_group_team: str = Field(default='-1,-1', title='switch_group_team', description='switch_group_team_help')
+    enable_switch_rich_man: bool = Field(default=False, title='大富翁切换御魂')
+    rich_man_group_team: str = Field(
+        default='-1,-1', title='大富翁御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
+    )
 
-    enable_switch_ap: bool = Field(default=False, title='enable')
-    ap_group_team: str = Field(default='-1,-1', title='switch_group_team', description='switch_group_team_help')
+    enable_switch_ap: bool = Field(default=False, title='体力爬塔切换御魂')
+    ap_group_team: str = Field(
+        default='-1,-1', title='体力爬塔御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
+    )
 
-    enable_switch_pass: bool = Field(default=False, title='enable')
-    pass_group_team: str = Field(default='-1,-1', title='switch_group_team', description='switch_group_team_help')
+    enable_switch_pass: bool = Field(default=False, title='旧门票简单切换御魂')
+    pass_group_team: str = Field(
+        default='-1,-1', title='旧门票简单御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
+    )
 
-    enable_switch_pass_hard: bool = Field(default=False, title='enable')
-    pass_hard_group_team: str = Field(default='-1,-1', title='switch_group_team', description='switch_group_team_help')
+    enable_switch_pass_hard: bool = Field(default=False, title='旧门票困难切换御魂')
+    pass_hard_group_team: str = Field(
+        default='-1,-1', title='旧门票困难御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
+    )
 
-    enable_switch_boss: bool = Field(default=False, title='enable')
-    boss_group_team: str = Field(default='-1,-1', title='switch_group_team', description='switch_group_team_help')
+    enable_switch_boss: bool = Field(default=False, title='首领挑战切换御魂')
+    boss_group_team: str = Field(
+        default='-1,-1', title='首领挑战御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
+    )
 
-    enable_switch_ap100: bool = Field(default=False, title='enable')
-    ap100_group_team: str = Field(default='-1,-1', title='switch_group_team', description='switch_group_team_help')
+    enable_switch_ap100: bool = Field(default=False, title='百体爬塔切换御魂')
+    ap100_group_team: str = Field(
+        default='-1,-1', title='百体爬塔御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
+    )
 
-    enable_switch_fakegod: bool = Field(default=False, title='enable')
-    fakegod_group_team: str = Field(default='-1,-1', title='switch_group_team', description='switch_group_team_help')
+    enable_switch_fakegod: bool = Field(default=False, title='伪神降临切换御魂')
+    fakegod_group_team: str = Field(
+        default='-1,-1', title='伪神降临御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
+    )
 
-    enable_switch_gridwalk: bool = Field(default=False, title='enable')
-    gridwalk_group_team: str = Field(default='-1,-1', title='switch_group_team', description='switch_group_team_help')
+    enable_switch_gridwalk: bool = Field(default=False, title='牌中幻境切换御魂')
+    gridwalk_group_team: str = Field(
+        default='-1,-1', title='牌中幻境御魂预设', description=ACTIVITY_SOUL_PRESET_HELP,
+    )
 
     @model_validator(mode='before')
     @classmethod
@@ -378,15 +403,15 @@ class ActivityShikigami(ConfigBase):
         settings_section('switch_soul_config', '切换御魂', variants=[
             {'id': key, 'label': label, 'groups': [{'name': 'switch_soul_config',
                 'fields': [f'enable_switch_{key}', f'{key}_group_team'],
-                'labels': {f'enable_switch_{key}': '启用该功能', f'{key}_group_team': '御魂装配分组设置'}}]}
-            for key, label in (('rich_man', '大富翁'), ('exp_encounter', '遭遇战'), ('ap', '体力'),
-                               ('pass', '门票简单'), ('pass_hard', '门票困难'), ('ap100', '百体'), ('boss', '首领'),
-                               ('fakegod', '伪神'), ('gridwalk', '牌中幻境（走格子）'))]),
+                'labels': {f'enable_switch_{key}': '启用切换御魂', f'{key}_group_team': '御魂预设'}}]}
+            for key, label in (('rich_man', '大富翁'), ('exp_encounter', '探索遭遇战'), ('ap', '体力爬塔'),
+                               ('pass', '旧门票简单'), ('pass_hard', '旧门票困难'), ('ap100', '百体爬塔'), ('boss', '首领挑战'),
+                               ('fakegod', '伪神降临'), ('gridwalk', '牌中幻境（走格子）'))]),
         settings_section('battle_config', '战斗配置', variants=[
             {'id': key, 'label': label, 'groups': [{'name': f'{key}_battle_conf'}]}
-            for key, label in (('rich_man', '大富翁'), ('exp_encounter', '遭遇战'), ('ap', '体力'), ('pass', '门票简单'),
-                               ('pass_hard', '门票困难'), ('ap100', '百体'), ('boss', '首领'),
-                               ('fakegod', '伪神'), ('gridwalk', '牌中幻境（走格子）'))]),
+            for key, label in (('rich_man', '大富翁'), ('exp_encounter', '探索遭遇战'), ('ap', '体力爬塔'),
+                               ('pass', '旧门票简单'), ('pass_hard', '旧门票困难'), ('ap100', '百体爬塔'), ('boss', '首领挑战'),
+                               ('fakegod', '伪神降临'), ('gridwalk', '牌中幻境（走格子）'))]),
     ]
 
     # OASX 按字段顺序排版：任务调度、通用设置、切换御魂、各模式战斗配置。
